@@ -148,14 +148,54 @@ CONTROL
 chmod 755 "$PKG/DEBIAN"
 chmod 644 "$PKG/DEBIAN/control"
 
-echo "== staging 冒烟测试（精简后编译产物直接启动） =="
+echo "== staging 冒烟测试（精简后编译产物 + 原生模块 + web 全量激活） =="
 (
-  cd /tmp 2>/dev/null || cd "$WORK"
-  DSH_TELEMETRY_DISABLED=1 \
-  NARB_BACKEND=napi \
-  NARB_DISABLE_NATIVE_CACHE=1 \
-  NARB_DISABLE_OPTIONAL_PACKAGE=1 \
+  SMOKE_HOME=$(mktemp -d /tmp/dsh-smoke-XXXXXX 2>/dev/null || mktemp -d "$WORK/dsh-smoke-XXXXXX")
+  trap 'rm -rf "$SMOKE_HOME"' EXIT
+  cd "$SMOKE_HOME"
+  export DSH_HOME="$SMOKE_HOME/home"
+  export DSH_TELEMETRY_DISABLED=1
+  export NARB_BACKEND=napi
+  export NARB_DISABLE_NATIVE_CACHE=1
+  export NARB_DISABLE_OPTIONAL_PACKAGE=1
+
+  echo "  [1/3] CLI --version"
   timeout 60 node "$PKG/$PAYLOAD_REL/apps/cli/lib/bin.js" --version
+
+  echo "  [2/3] 原生模块加载 (@deepseek-ai/node-addon-system/flock)"
+  SMOKE_PAYLOAD="$PKG/$PAYLOAD_REL" SMOKE_DIR="$SMOKE_HOME" timeout 30 node --input-type=module -e '
+    import { createRequire } from "node:module";
+    import { openSync, closeSync, unlinkSync } from "node:fs";
+    import { join } from "node:path";
+    import { pathToFileURL } from "node:url";
+    const base = join(process.env.SMOKE_PAYLOAD, "packages/session/session-persistence-jsonl/lib/index.js");
+    const req = createRequire(base);
+    const entryPkg = req.resolve("@deepseek-ai/node-addon-system/package.json");
+    const flockMod = await import(pathToFileURL(entryPkg.replace(/package\.json$/, "lib/flock.js")).href);
+    const lockFile = join(process.env.SMOKE_DIR, "flock.test");
+    const fd = openSync(lockFile, "w");
+    try {
+      await flockMod.tryLockExclusive(fd);
+    } finally {
+      closeSync(fd);
+      unlinkSync(lockFile);
+    }
+    console.log("flock ok:", entryPkg);
+  '
+
+  echo "  [3/3] web profile 全量插件激活检查"
+  BOOT_LOG="$SMOKE_HOME/boot.log"
+  timeout 60 node "$PKG/$PAYLOAD_REL/apps/cli/lib/bin.js" web --help >"$BOOT_LOG" 2>&1 || {
+    echo "!! dsh web --help 启动失败:"
+    cat "$BOOT_LOG"
+    exit 1
+  }
+  if grep -Eq 'did not activate|failed to import|ERR_MODULE_NOT_FOUND|startup failed' "$BOOT_LOG"; then
+    echo "!! 检测到插件未激活或模块缺失:"
+    cat "$BOOT_LOG"
+    exit 1
+  fi
+  echo "  [3/3] web profile 激活通过（0 告警）"
 ) || {
   echo "!! staging 冒烟测试失败，终止打包"; exit 1; }
 

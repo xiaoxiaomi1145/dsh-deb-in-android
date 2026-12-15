@@ -11,12 +11,14 @@ import { spawnSync } from 'node:child_process'
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
 } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -69,9 +71,9 @@ function listWorkspacePackageDirs() {
   scan1('vendor')
   scan1('vendor/im')
   scan2('packages')
-  if (existsSync(join(root, 'native/system/package.json'))) {
-    dirs.push(join(root, 'native/system'))
-  }
+  // Note: native/system itself is a private workspace wrapper whose children under
+  // native/system/packages/* are the actual runtime packages (@deepseek-ai/node-addon-system*).
+  // Only enumerate leaf packages so pruning never deletes the container directory.
   scan1('native/system/packages')
   return dirs
 }
@@ -142,7 +144,8 @@ const enqueueDir = (dir) => {
 }
 
 enqueueDir(join(root, 'apps/cli'))
-// Always keep our Android native flock addon package (resolved dynamically at runtime).
+// Always keep our Android native flock entry & linux-arm64 addon packages.
+enqueueDir(join(root, 'native/system/packages/entry'))
 enqueueDir(join(root, 'native/system/packages/linux-arm64'))
 
 // Explicitly retain sharp wasm32 fallback (declared on root package.json) unless omitted.
@@ -167,10 +170,18 @@ for (let i = 0; i < queue.length; i += 1) {
 const pnpmHoisted = join(pnpmDir, 'node_modules')
 if (existsSync(pnpmHoisted)) keptPnpmEntries.add(pnpmHoisted)
 
-// 3. Remove unreachable workspace packages.
+// 3. Remove unreachable workspace packages (never deleting any ancestor of a kept package).
 let removedWorkspace = 0
 for (const [real, dir] of workspaceRealToDir) {
   if (keptWorkspaceDirs.has(real)) continue
+  let isAncestorOfKept = false
+  for (const kept of keptWorkspaceDirs) {
+    if (isUnder(kept, real)) {
+      isAncestorOfKept = true
+      break
+    }
+  }
+  if (isAncestorOfKept) continue
   rmSync(dir, { recursive: true, force: true })
   removedWorkspace += 1
 }
@@ -426,8 +437,74 @@ if (existsSync(rootBin)) {
   }
 }
 
+// Clean up non-runtime build/test files directly inside native/system without touching native/system/packages.
+const nativeSystemDir = join(root, 'native/system')
+if (existsSync(nativeSystemDir)) {
+  for (const trash of ['docs', 'scripts', 'test', 'node_modules', 'tsconfig.json', 'tsconfig.base.json', 'AGENTS.md', 'README.md', 'README.zh.md', 'README.i18n.yaml']) {
+    rmSync(join(nativeSystemDir, trash), { recursive: true, force: true })
+  }
+}
+
+// Ensure @deepseek-ai/node-addon-system-linux-arm64 is resolvable from native/system/packages/entry
+// even if pnpm omitted optionalDependencies whose package.json declares "os": ["linux"] on Android.
+const nativeEntryDir = join(root, 'native/system/packages/entry')
+const nativeLinuxArm64Dir = join(root, 'native/system/packages/linux-arm64')
+if (existsSync(join(nativeEntryDir, 'package.json')) && existsSync(join(nativeLinuxArm64Dir, 'package.json'))) {
+  const scopeDir = join(nativeEntryDir, 'node_modules', '@deepseek-ai')
+  const linkPath = join(scopeDir, 'node-addon-system-linux-arm64')
+  if (!existsSync(join(linkPath, 'package.json'))) {
+    mkdirSync(scopeDir, { recursive: true })
+    rmSync(linkPath, { recursive: true, force: true })
+    symlinkSync('../../../linux-arm64', linkPath)
+  }
+}
+
+// Also remove broken .claude/skills dangling symlink if present.
+const claudeSkillsLink = join(root, '.claude', 'skills')
+try {
+  if (lstatSync(claudeSkillsLink).isSymbolicLink() && !existsSync(claudeSkillsLink)) {
+    rmSync(claudeSkillsLink, { force: true })
+  }
+} catch { /* ignore */ }
+
+// 8. Post-prune integrity check: verify all kept workspace runtime dependencies & critical Android natives exist.
+const missingDeps = new Map()
+for (const dir of keptWorkspaceDirs) {
+  const pkg = readJson(join(dir, 'package.json'))
+  if (!pkg) continue
+  for (const dep of Object.keys(pkg.dependencies ?? {})) {
+    if (!resolveDepDir(dir, dep)) {
+      if (!missingDeps.has(dep)) missingDeps.set(dep, [])
+      missingDeps.get(dep).push(relative(root, dir))
+    }
+  }
+}
+const requiredFiles = [
+  'apps/cli/lib/bin.js',
+  'native/system/packages/entry/package.json',
+  'native/system/packages/entry/lib/flock.js',
+  'native/system/packages/entry/lib/index.js',
+  'native/system/packages/linux-arm64/package.json',
+  'native/system/packages/linux-arm64/bin/musl/system.node',
+]
+const missingFiles = requiredFiles.filter((rel) => !existsSync(join(root, rel)))
+
 console.log(
   `[prune] kept workspace=${keptWorkspaceDirs.size} (removed ${removedWorkspace}), `
   + `kept .pnpm=${keptPnpmEntries.size} (removed ${removedPnpm}, foreign=${removedForeign}), `
   + `stripped files/dirs=${removedFiles}, stripped .node=${strippedNodes}`
 )
+
+if (missingDeps.size > 0 || missingFiles.length > 0) {
+  if (missingFiles.length > 0) {
+    console.error('[prune] FATAL: missing required runtime files:')
+    for (const f of missingFiles) console.error('  -', f)
+  }
+  if (missingDeps.size > 0) {
+    console.error('[prune] FATAL: unresolved workspace runtime dependencies after pruning:')
+    for (const [dep, users] of [...missingDeps.entries()].sort()) {
+      console.error(`  - ${dep} (required by: ${users.slice(0, 5).join(', ')}${users.length > 5 ? ` +${users.length - 5}` : ''})`)
+    }
+  }
+  process.exit(1)
+}
