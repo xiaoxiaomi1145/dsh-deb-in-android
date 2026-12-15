@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -6,18 +6,20 @@ ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
 OUT="${1:-$ROOT/dsh-all-patches.sh}"
 
 FILES=("scripts/apply-all-patches.sh")
-if [ -f "$ROOT/scripts/patch-pentest.sh" ]; then FILES+=("scripts/patch-pentest.sh"); fi
-for f in "$ROOT"/patches/*.patch "$ROOT"/patches/MANIFEST.txt "$ROOT"/patches/addon/*.patch "$ROOT"/env/*; do
+for helper in scripts/patch-pentest.sh scripts/verify-patch.py scripts/auto-merge.py scripts/apply-fallback.py scripts/postpatch.py; do
+  if [ -f "$ROOT/$helper" ]; then FILES+=("$helper"); fi
+done
+for f in "$ROOT"/patches/*.patch "$ROOT"/patches/*.skip-if "$ROOT"/patches/MANIFEST.txt "$ROOT"/patches/addon/*.patch "$ROOT"/env/*; do
   if [ -f "$f" ]; then FILES+=("${f#"$ROOT"/}"); fi
 done
 
 {
-  printf '#!/data/data/com.termux/files/usr/bin/bash\n'
+  printf '#!/usr/bin/env bash\n'
   cat <<'HEADER'
 set -euo pipefail
 
 SELF=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
-TMP=$(mktemp -d "${TMPDIR:-${PREFIX:-/data/data/com.termux/files/usr}/tmp}/dsh-patches.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/dsh-patches.XXXXXX" 2>/dev/null || mktemp -d "/tmp/dsh-patches.XXXXXX")
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 mkdir -p "$TMP/scripts" "$TMP/patches/addon" "$TMP/env"

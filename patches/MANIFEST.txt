@@ -1,16 +1,16 @@
-base_tag=dsh-v0.2.2-rc.2
-base_commit=ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c
-generated=2026-11-13T00:43:50+08:00
-repo=/data/data/com.termux/files/usr/tmp/wt-022
+base_tag=dsh-v0.3.0-rc.2
+base_commit=3c8592f5417a5cb74e52832ac656260f3a3b58ee
+generated=2026-12-15T13:00:08+00:00
+repo=/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ca679672-32eb-40f2-91d7-a09e4b752ac0/scratch/dsh
 
-ef938df51403e3a73a4c38e20c5e234905edcb362b6f1ab9c1ed09c139687d9a  01-plugin-manager-hang.patch  3 files
-de2306ddb8907ca51f942053bc3a9e9e6a1eb82a5a15b5a5796a5d41ced021b6  02-telemetry-rows.patch  4 files
-ca49992f618ea6b6959a3262edc78bdbae6be3102e41d79f65aef26fb13e5d77  03-termux-fs.patch  5 files
-e2fb1591095a10ba5bc268437e2906ff10f05daf293d0b8971625ccc456a686d  04-session-jsonl.patch  2 files
-c40e45997cfe800a9718bf1dcea4988fe9829da9af1b0d4da4d843286541fa61  05-native-android.patch  4 files
-097d56a9b03d3955c9c88f5d2ea777fe95186c83407ab9a975936d27bc0afd15  06-perf-misc.patch  4 files
-a22918eeb64fd8eb8724863e2e2e060d5aa4fd8f859ac05ed1e7597df43fc2cf  07-sharp-wasm32.patch  1 files
-5d86e07ec836aca86efdb5c1c64280d4bf50ab16cca34f718c3dc3382c0f3581  08-lockfile.patch  1 files
-c6e46f1805dba2e53ccd647f053132096f36e713b10bf9767b86178ac4874af1  09-web-worker-context.patch  1 files
-f1cc46d4ef32946e49ab1d6c321bf31efa9630213167764af73913217e955d53  10-config-editor-composition.patch  2 files
-c7a4cda994e24b43becd9eaaacd51010e19883aa71c93f5528abd8b5b4e51db1  11-message-quotes.patch  44 files
+91f18c45436ea4c731132995a3bee2078161fbe714af3bdae53aba1cbe5a7e4d  01-plugin-manager-hang.patch  3 files
+88a6a645e461b570ed8113d0ef8aa5527d73d8c3443daf28074c59691649cfe2  02-telemetry-rows.patch  4 files
+22be0f7d9d269aea6332e45e83898ba82cf1e87a21b13c708b4e781dbad7b9ac  03-termux-fs.patch  6 files
+dac031060357a1ae13aaed4693a6b03dddd5ca615dc4ec536dc2c68f6195f722  04-session-jsonl.patch  5 files
+fa4c462453240910dc6b918a0356732269c287d9eacb291670f0b834b94b39f7  05-native-android.patch  4 files
+d8ddd478dba0ebdf3bdb027c25ae5adc19eb318ddb2386b6dc1d9412100ed549  06-perf-misc.patch  5 files
+e6c71c678f31d210528bbc0c6db74dafb684473a2f1b7f863d6feb5afdc1fff1  07-sharp-wasm32.patch  1 files
+6388142da988024e8ffd363aea505d7c8d1c1c3ad4e8c8d73c1e63aeed0fbb79  08-lockfile.patch  1 files
+3c63602bd36746032f6fb2c216916565e728f2ddb97acaeff1d8056c9d483071  09-web-worker-context.patch  1 files
+b773cd5088f8244788a4f88492a247f15efe5025e154600ba6586d12a394f206  10-config-editor-composition.patch  2 files
+1d8da7202b318d4ed1547a503c977f557e0b4aa02c3cc459b99d2fd807a92c4a  12-mobile-startup-io-perf.patch  7 files

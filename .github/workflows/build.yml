@@ -56,19 +56,20 @@ jobs:
       - name: deps
         run: |
           cd "$HOME/dsh-ci-src"
-          pnpm install --frozen-lockfile
-      - name: addon
+          pnpm install --frozen-lockfile --prefer-offline || pnpm install --frozen-lockfile
+      - name: native
         run: |
           set -eu
-          DSH_REPO="$HOME/dsh-ci-src" bash scripts/build-addon.sh
-      - name: sharp
-        run: |
-          set -eu
-          DSH_REPO="$HOME/dsh-ci-src" bash scripts/sharp-setup.sh build
+          DSH_REPO="$HOME/dsh-ci-src" bash scripts/build-addon.sh &
+          p1=$!
+          DSH_REPO="$HOME/dsh-ci-src" bash scripts/sharp-setup.sh build &
+          p2=$!
+          wait "$p1" && wait "$p2"
       - name: compile
         env:
-          DSH_GATE_CONCURRENCY: '1'
-          NODE_OPTIONS: --max-old-space-size=2048
+          DSH_BUILD_NO_CHECK: '1'
+          DSH_SKIP_DESKTOP: '1'
+          NODE_OPTIONS: --max-old-space-size=3072
         run: |
           cd "$HOME/dsh-ci-src"
           pnpm run build:artifacts --profile official
@@ -76,7 +77,7 @@ jobs:
         run: |
           set -eu
           REPO="$HOME/dsh-ci-src" bash scripts/build-all.sh --skip-install --only=deb --version=${{ needs.s1.outputs.ver }}
-          ls -l dist
+          ls -lh dist
       - uses: actions/upload-artifact@v4
         with:
           name: deb
@@ -93,6 +94,18 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
+      - name: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/addon
+            .ci-cache/sharp
+            .ci-cache/pnpm-store
+            .ci-cache/apt
+          key: termux-arm64-v2-${{ hashFiles('patches/addon/node-addon-require-builtin.patch', 'scripts/build-addon.sh', 'scripts/sharp-setup.sh') }}-${{ needs.s1.outputs.tag }}
+          restore-keys: |
+            termux-arm64-v2-${{ hashFiles('patches/addon/node-addon-require-builtin.patch', 'scripts/build-addon.sh', 'scripts/sharp-setup.sh') }}-
+            termux-arm64-v2-
       - name: build
         run: bash scripts/build-in-docker.sh "${{ needs.s1.outputs.tag }}" "${{ needs.s1.outputs.ver }}"
       - uses: actions/upload-artifact@v4

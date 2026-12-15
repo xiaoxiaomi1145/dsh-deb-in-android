@@ -1,5 +1,5 @@
 diff --git a/apps/web/product-isolation.ts b/apps/web/product-isolation.ts
-index c716329078..5191b7480e 100644
+index c7163290..5191b748 100644
 --- a/apps/web/product-isolation.ts
 +++ b/apps/web/product-isolation.ts
 @@ -58,7 +58,7 @@ export function productWebBundleIsolation(repository: string, webRoot: string):

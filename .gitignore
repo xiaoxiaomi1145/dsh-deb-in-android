@@ -4,4 +4,5 @@ node_modules/
 *.deb
 *.log
 .ci/
+.ci-cache/
 .ci-inner.sh

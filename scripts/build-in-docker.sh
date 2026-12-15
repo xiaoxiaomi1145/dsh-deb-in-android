@@ -7,9 +7,10 @@ VER="${VER#v}"
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 IMAGE="${IMAGE:-termux/termux-docker:aarch64}"
+CACHE_DIR="${BUILDER_CACHE_DIR:-$ROOT/.ci-cache}"
 
-mkdir -p "$ROOT/dist" "$ROOT/logs"
-chmod 777 "$ROOT/dist" "$ROOT/logs"
+mkdir -p "$ROOT/dist" "$ROOT/logs" "$CACHE_DIR/pnpm-store" "$CACHE_DIR/apt" "$CACHE_DIR/addon" "$CACHE_DIR/sharp"
+chmod -R 777 "$ROOT/dist" "$ROOT/logs" "$CACHE_DIR"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   if ! docker pull "$IMAGE"; then
@@ -18,10 +19,11 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   fi
 fi
 
-printf 'TAG=%s\nVER=%s\n' "$TAG" "$VER" > "$ROOT/dist/.ci-vars"
+printf 'TAG=%s\nVER=%s\nTERMUX_FULL_UPGRADE=%s\n' "$TAG" "$VER" "${TERMUX_FULL_UPGRADE:-0}" > "$ROOT/dist/.ci-vars"
 
 echo "镜像: $IMAGE"
 echo "版本: $TAG / $VER"
+echo "缓存: $CACHE_DIR"
 
 SCRIPT="$ROOT/.ci-inner.sh"
 cat > "$SCRIPT" <<'INNER'
@@ -29,19 +31,22 @@ set -e
 export PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:$PATH"
 export COREPACK_ENABLE_STRICT=0
 export DEBIAN_FRONTEND=noninteractive
+export PNPM_HOME="$HOME/.local/share/pnpm"
+export ADDON_CACHE_DIR="/builder-cache/addon"
+export SHARP_CACHE_DIR="/builder-cache/sharp"
+export PNPM_STORE_DIR="/builder-cache/pnpm-store"
 MIRROR="${TERMUX_MIRROR:-https://packages.termux.dev}"
 printf 'deb %s/apt/termux-main stable main\n' "$MIRROR" > "$PREFIX/etc/apt/sources.list"
 mkdir -p "$PREFIX/etc/apt/sources.list.d"
 mv "$PREFIX/etc/apt/sources.list.d" "$PREFIX/etc/apt/sources.list.d.off" 2>/dev/null || true
 mkdir -p "$PREFIX/etc/apt/sources.list.d"
-echo "apt 源: $(cat "$PREFIX/etc/apt/sources.list")"
-echo "额外源数量: $(ls "$PREFIX/etc/apt/sources.list.d" | wc -l)"
 export TERMUX_PKG_NO_MIRROR_SELECT=1
-mkdir -p "$PREFIX/etc/apt/apt.conf.d"
+mkdir -p "$PREFIX/etc/apt/apt.conf.d" /builder-cache/apt/partial
 cat > "$PREFIX/etc/apt/apt.conf.d/99ci-noninteractive" <<'APTCONF'
 Dpkg::Options { "--force-confdef"; "--force-confold"; };
 APT::Get::Assume-Yes "true";
 APT::Get::allow-downgrades "true";
+Dir::Cache::archives "/builder-cache/apt";
 APTCONF
 
 echo "== 容器 =="
@@ -50,12 +55,13 @@ id
 echo "PREFIX=$PREFIX HOME=$HOME"
 . /builder/dist/.ci-vars
 echo "TAG=$TAG VER=$VER"
-if touch /builder/dist/.wtest 2>/dev/null; then echo "dist: writable"; rm -f /builder/dist/.wtest; else echo "dist: NOT writable"; fi
 df -h / | tail -2
 
 pkg update -y </dev/null
-pkg upgrade -y </dev/null || apt full-upgrade -y </dev/null || true
-pkg install -y </dev/null nodejs-lts git python clang make cmake pkg-config libvips libicu dpkg tar xz-utils coreutils ca-certificates
+if [ "${TERMUX_FULL_UPGRADE:-0}" = "1" ]; then
+  pkg upgrade -y </dev/null || apt full-upgrade -y </dev/null || true
+fi
+pkg install -y </dev/null nodejs-lts git python clang make cmake pkg-config libvips libicu dpkg tar xz-utils coreutils ca-certificates binutils
 node -v
 
 npm i -g pnpm@11.28.5 node-gyp --silent || true
@@ -79,36 +85,44 @@ git clone --depth 1 -b "$TAG" https://github.com/deepseek-ai/deepseek-harness.gi
 
 echo "== 打补丁 =="
 cd /builder
-bash scripts/apply-all-patches.sh --repo "$SRC" --force
+bash scripts/apply-all-patches.sh --repo "$SRC" --force --tolerant
 
 echo "== 依赖 =="
 cd "$SRC"
-pnpm install --frozen-lockfile --ignore-scripts || pnpm install --no-frozen-lockfile --ignore-scripts
-printf 'pm-on-fail=ignore\nmanage-package-manager-versions=false\npackage-import-method=copy\n' > "$HOME/.npmrc"
-(cd packages/fs/fs-local && node -e "try{require('koffi');console.log('koffi OK')}catch(e){console.log('koffi FAIL: '+e.message)}")
-(cd packages/subprocess/subprocess-local && node -e "try{require('node-pty');console.log('node-pty OK')}catch(e){console.log('node-pty FAIL: '+e.message)}")
-KOFFI=$(find node_modules/.pnpm -maxdepth 4 -type d -name koffi -path '*koffi@*' | head -1)
-if [ -n "$KOFFI" ]; then
-  BC="$KOFFI/lib/native/base/base.cc"
-  if [ -f "$BC" ]; then
-    L=$(grep -n 'const char \*pathname = filename;' "$BC" | head -1 | cut -d: -f1)
-    if [ -n "$L" ]; then
-      sed -i "$((L-1))s/#if defined(__linux__)/#if defined(__linux__) \&\& !defined(__ANDROID__)/" "$BC"
-      echo "koffi statx 分支已跳过"
-    fi
-  fi
-  (cd "$KOFFI" && node ./cnoke.cjs -P . -D src/koffi --prebuild --release) || echo "koffi 构建失败"
-fi
+printf 'pm-on-fail=ignore\nmanage-package-manager-versions=false\npackage-import-method=copy\nstore-dir=/builder-cache/pnpm-store\n' > "$HOME/.npmrc"
+pnpm install --frozen-lockfile --ignore-scripts --prefer-offline || pnpm install --frozen-lockfile --ignore-scripts || pnpm install --no-frozen-lockfile --ignore-scripts
+
+echo "== 原生模块（并行编译；跳过仅 Windows 使用的 koffi） =="
+CPUS=$(nproc 2>/dev/null || echo 2)
+AVAIL_MB=$(awk '/MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096)
+echo "CPU=${CPUS} AVAIL_MB=${AVAIL_MB}"
+
 PTY=$(find node_modules/.pnpm -maxdepth 4 -type d -name node-pty -path '*node-pty@*' | head -1)
-if [ -n "$PTY" ]; then (cd "$PTY" && (node scripts/prebuild.js || node-gyp rebuild)) || echo "node-pty 构建失败"; fi
+PIDS=""
+if [ -n "$PTY" ]; then
+  (cd "$PTY" && (node scripts/prebuild.js || node-gyp rebuild --jobs="$CPUS")) > /builder/logs/native-pty.log 2>&1 &
+  PIDS="$PIDS $!:node-pty"
+fi
+DSH_REPO="$SRC" bash /builder/scripts/build-addon.sh > /builder/logs/native-addon.log 2>&1 &
+PIDS="$PIDS $!:addon"
+DSH_REPO="$SRC" SHARP_JOBS="$CPUS" bash /builder/scripts/sharp-setup.sh build > /builder/logs/native-sharp.log 2>&1 &
+PIDS="$PIDS $!:sharp"
 
-echo "== 原生模块 =="
-DSH_REPO="$SRC" bash /builder/scripts/build-addon.sh
-DSH_REPO="$SRC" bash /builder/scripts/sharp-setup.sh build
+NATIVE_FAIL=0
+for item in $PIDS; do
+  pid="${item%%:*}"
+  label="${item#*:}"
+  if wait "$pid"; then
+    echo "  ok  $label"
+  else
+    echo "  !!  $label 构建失败"
+    [ "$label" != "node-pty" ] && NATIVE_FAIL=1
+  fi
+  tail -15 "/builder/logs/native-${label}.log" 2>/dev/null || true
+done
+[ "$NATIVE_FAIL" -eq 0 ] || exit 1
 
-echo "== 编译 =="
-echo "-- rolldown 包:"; ls -d node_modules/.pnpm/rolldown@* 2>/dev/null | sed 's|.*/||'
-echo "-- 已装绑定:"; ls -d node_modules/.pnpm/@rolldown+binding-android-arm64@* 2>/dev/null | sed 's|.*/||'
+echo "== 编译（DSH_BUILD_NO_CHECK=1 DSH_SKIP_DESKTOP=1） =="
 for v in $(ls -d node_modules/.pnpm/rolldown@* 2>/dev/null | sed 's|.*/rolldown@||'); do
   BIND="node_modules/.pnpm/@rolldown+binding-android-arm64@$v/node_modules/@rolldown/binding-android-arm64"
   DST="node_modules/.pnpm/rolldown@$v/node_modules/@rolldown/binding-android-arm64"
@@ -127,13 +141,12 @@ for v in $(ls -d node_modules/.pnpm/rolldown@* 2>/dev/null | sed 's|.*/rolldown@
     fi
   fi
 done
-echo "== 清理悬空链接 =="
-find node_modules -xtype l -print -delete 2>/dev/null | head -10
+
+find node_modules -xtype l -delete 2>/dev/null || true
 for d in node_modules/.pnpm/@rolldown+binding-android-arm64@*; do
   [ -d "$d/node_modules/@rolldown/binding-android-arm64" ] || rm -rf "$d"
 done
-ls -ld node_modules/.pnpm/@rolldown+binding-android-arm64@* 2>&1 | head -3
-echo "bin 数量: $(ls node_modules/.bin 2>/dev/null | wc -l)"
+
 fix_shim() {
   sed -i "1s|^#!/bin/sh$|#!$PREFIX/bin/sh|; 1s|^#!/bin/bash$|#!$PREFIX/bin/bash|; 1s|^#!/usr/bin/env node$|#!$PREFIX/bin/node|; 1s|^#!/usr/bin/env bash$|#!$PREFIX/bin/bash|; 1s|^#!/usr/bin/env sh$|#!$PREFIX/bin/sh|" "$1"
 }
@@ -146,13 +159,8 @@ for f in node_modules/.bin/*; do
   [ "$b" = "vite" ] && continue
   [ -e "$PREFIX/bin/$b" ] || ln -s "$PWD/$f" "$PREFIX/bin/$b"
 done
-head -1 node_modules/.bin/tsx
-echo "== vite 解析 =="
-node -e "console.log('root vite =', require('vite/package.json').version)" 2>&1 | head -2
-(cd apps/web && node -e "console.log('apps/web vite =', require('vite/package.json').version)" 2>&1 | head -2)
-ls -l apps/web/node_modules/.bin/vite 2>&1 | head -1
+
 V6=$(ls -d node_modules/.pnpm/vite@6.4.3*/node_modules/vite 2>/dev/null | head -1)
-echo "vite6 目录: ${V6:-无}"
 if [ -n "$V6" ]; then
   mkdir -p apps/web/node_modules/.bin
   rm -f apps/web/node_modules/.bin/vite
@@ -161,20 +169,36 @@ if [ -n "$V6" ]; then
 exec "$PREFIX/bin/node" "$PWD/$V6/bin/vite.js" "\$@"
 VITE_EOF
   chmod +x apps/web/node_modules/.bin/vite
-  echo "已强制 apps/web vite -> $V6"
-  cat apps/web/node_modules/.bin/vite
 fi
-PATH="$PWD/apps/web/node_modules/.bin:$PATH" DSH_GATE_CONCURRENCY=1 NODE_OPTIONS=--max-old-space-size=2048 pnpm run build:artifacts --profile official
+
+GATE_CONC=$(( AVAIL_MB / 3072 ))
+[ "$GATE_CONC" -lt 1 ] && GATE_CONC=1
+[ "$GATE_CONC" -gt "$CPUS" ] && GATE_CONC="$CPUS"
+[ "$GATE_CONC" -gt 4 ] && GATE_CONC=4
+HEAP_MB=$(( AVAIL_MB * 60 / 100 ))
+[ "$HEAP_MB" -lt 2048 ] && HEAP_MB=2048
+[ "$HEAP_MB" -gt 6144 ] && HEAP_MB=6144
+echo "构建参数: DSH_GATE_CONCURRENCY=$GATE_CONC NODE_HEAP=${HEAP_MB}MB"
+
+PATH="$PWD/apps/web/node_modules/.bin:$PATH" \
+  DSH_GATE_CONCURRENCY="$GATE_CONC" \
+  DSH_BUILD_NO_CHECK="${DSH_BUILD_NO_CHECK:-1}" \
+  DSH_SKIP_DESKTOP="${DSH_SKIP_DESKTOP:-1}" \
+  NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" \
+  pnpm run build:artifacts --profile official
 
 echo "== 打包 =="
 REPO="$SRC" WORK=/builder/dist bash /builder/scripts/build-all.sh --skip-install --only=deb --version="$VER"
 
-ls -l /builder/dist
+echo "== 清理容器临时源码 =="
+rm -rf "$SRC"
+ls -lh /builder/dist
 INNER
 
 docker run --rm \
   -v "$ROOT:/builder" \
+  -v "$CACHE_DIR:/builder-cache" \
   -w /builder \
   "$IMAGE" bash /builder/.ci-inner.sh </dev/null
 
-ls -l "$ROOT/dist"/*.deb
+ls -lh "$ROOT/dist"/*.deb

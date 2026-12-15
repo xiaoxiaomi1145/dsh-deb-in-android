@@ -1,8 +1,8 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 3bb5b2fd3e..f931aded9e 100644
+index 09dd7908..bc6c11ad 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -26,6 +26,10 @@ patchedDependencies:
+@@ -29,6 +29,10 @@ patchedDependencies:
  importers:
  
    .:
@@ -13,7 +13,7 @@ index 3bb5b2fd3e..f931aded9e 100644
      devDependencies:
        '@deepseek-ai/dsh-action-cards':
          specifier: workspace:*
-@@ -26924,7 +26928,6 @@ snapshots:
+@@ -34761,7 +34765,6 @@ snapshots:
    '@emnapi/runtime@1.11.3':
      dependencies:
        tslib: 2.8.1
@@ -21,7 +21,7 @@ index 3bb5b2fd3e..f931aded9e 100644
  
    '@emnapi/wasi-threads@1.2.1':
      dependencies:
-@@ -27456,7 +27459,6 @@ snapshots:
+@@ -35312,7 +35315,6 @@ snapshots:
    '@img/sharp-wasm32@0.35.5':
      dependencies:
        '@emnapi/runtime': 1.11.3

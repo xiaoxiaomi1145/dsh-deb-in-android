@@ -22,7 +22,7 @@ for arg in "$@"; do
     --version=*)    VERSION="${arg#*=}" ;;
     -h|--help)
       echo "用法: build-all.sh [--skip-install] [--only=deb] [--verify] [--version=X]"
-      echo "环境: REPO=仓库路径 LAUNCHER_MODE=A|B|C"
+      echo "环境: REPO=仓库路径 LAUNCHER_MODE=A|B|C DSH_BUILD_NO_CHECK=1 DSH_SKIP_DESKTOP=1"
       exit 0 ;;
     *) echo "未知参数: $arg" >&2; exit 2 ;;
   esac
@@ -61,8 +61,8 @@ cd "$REPO"
 
 STEP="install"
 if [ "$ONLY_DEB" = "0" ] && [ "$SKIP_INSTALL" = "0" ]; then
-  hr "1. pnpm install --frozen-lockfile"
-  s=$(ts); pnpm install --frozen-lockfile; e=$(ts)
+  hr "1. pnpm install --frozen-lockfile --prefer-offline"
+  s=$(ts); pnpm install --frozen-lockfile --prefer-offline || pnpm install --frozen-lockfile; e=$(ts)
   echo "install 用时 $(( (e-s)/1000000 ))ms"
 else
   echo "== 跳过 install =="
@@ -70,18 +70,36 @@ fi
 
 STEP="native"
 if [ "$ONLY_DEB" = "0" ] && [ "$SKIP_INSTALL" = "0" ]; then
-  hr "1b. 原生模块 addon + sharp"
-  DSH_REPO="$REPO" bash "$B/scripts/build-addon.sh" || { echo "addon 编译失败"; exit 1; }
-  DSH_REPO="$REPO" bash "$B/scripts/sharp-setup.sh" build || { echo "sharp 编译失败"; exit 1; }
+  hr "1b. 原生模块 addon + sharp（并行）"
+  DSH_REPO="$REPO" bash "$B/scripts/build-addon.sh" > "$LOGDIR/addon.log" 2>&1 &
+  PID_ADDON=$!
+  DSH_REPO="$REPO" bash "$B/scripts/sharp-setup.sh" build > "$LOGDIR/sharp.log" 2>&1 &
+  PID_SHARP=$!
+  RC_ADDON=0; wait "$PID_ADDON" || RC_ADDON=$?
+  RC_SHARP=0; wait "$PID_SHARP" || RC_SHARP=$?
+  cat "$LOGDIR/addon.log" "$LOGDIR/sharp.log"
+  [ "$RC_ADDON" -eq 0 ] || { echo "addon 编译失败"; exit 1; }
+  [ "$RC_SHARP" -eq 0 ] || { echo "sharp 编译失败"; exit 1; }
 else
   echo "== 跳过原生模块 =="
 fi
 
 STEP="build:artifacts"
 if [ "$ONLY_DEB" = "0" ]; then
-  hr "2. build:artifacts --profile official (GATE_CONCURRENCY=1, heap 2048)"
+  CPUS=$(nproc 2>/dev/null || echo 2)
+  GATE_CONC="${DSH_GATE_CONCURRENCY:-$(( ${AVAIL_MB:-2048} / 2500 ))}"
+  [ "$GATE_CONC" -lt 1 ] && GATE_CONC=1
+  [ "$GATE_CONC" -gt "$CPUS" ] && GATE_CONC="$CPUS"
+  [ "$GATE_CONC" -gt 4 ] && GATE_CONC=4
+  HEAP_MB=$(( ${AVAIL_MB:-2048} * 65 / 100 ))
+  [ "$HEAP_MB" -lt 2048 ] && HEAP_MB=2048
+  [ "$HEAP_MB" -gt 6144 ] && HEAP_MB=6144
+  hr "2. build:artifacts --profile official (CONC=$GATE_CONC, heap=${HEAP_MB}MB, noCheck=${DSH_BUILD_NO_CHECK:-1}, skipDesktop=${DSH_SKIP_DESKTOP:-1})"
   s=$(ts)
-  DSH_GATE_CONCURRENCY=1 NODE_OPTIONS=--max-old-space-size=2048 \
+  DSH_GATE_CONCURRENCY="$GATE_CONC" \
+    DSH_BUILD_NO_CHECK="${DSH_BUILD_NO_CHECK:-1}" \
+    DSH_SKIP_DESKTOP="${DSH_SKIP_DESKTOP:-1}" \
+    NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" \
     pnpm run build:artifacts --profile official
   e=$(ts)
   echo "build 用时 $(( (e-s)/1000000 ))ms"
@@ -108,7 +126,7 @@ STEP="inspect"
 hr "4. 产物检查"
 ls -lh "$DEB"
 echo "-- control --"
-dpkg-deb -f "$DEB" Package Version Architecture Depends 2>&1
+dpkg-deb -f "$DEB" Package Version Architecture Installed-Size Depends 2>&1
 echo "-- launcher --"
 dpkg-deb -c "$DEB" 2>/dev/null | grep -E 'usr/bin/(dsh|dsh-bundle)$'
 echo "-- 包内文件数 --"

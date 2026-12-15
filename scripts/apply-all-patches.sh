@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -uo pipefail
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -9,7 +9,7 @@ WITH_ENV=0
 WITH_SHIM=0
 FORCE=0
 TOLERANT=0
-NONCRIT="${DSH_NONCRIT:-02 06 10}"
+NONCRIT="${DSH_NONCRIT:-02 06 10 12}"
 SKIP=""
 
 die() { echo "错误: $*" >&2; exit 1; }
@@ -88,7 +88,8 @@ fi
 if [ -n "$BASE_TAG" ]; then
   missing_blobs=$(for p in "$PATCH_DIR"/*.patch; do
     [ -e "$p" ] || continue
-    sed -n 's/^index [0-9a-f]*\.\.\([0-9a-f]*\).*/\1/p' "$p" | while read -r b; do
+    sed -n 's/^index \([0-9a-f]*\)\.\.[0-9a-f]*.*/\1/p' "$p" | while read -r b; do
+      case "$b" in 0000000*) continue ;; esac
       git -C "$REPO" cat-file -e "$b" 2>/dev/null || printf '.\n'
     done
   done | wc -l | tr -d ' ')
@@ -98,7 +99,8 @@ if [ -n "$BASE_TAG" ]; then
     git -C "$REPO" fetch -q --no-tags --deepen=64 origin 2>/dev/null || true
     still=$(for p in "$PATCH_DIR"/*.patch; do
       [ -e "$p" ] || continue
-      sed -n 's/^index [0-9a-f]*\.\.\([0-9a-f]*\).*/\1/p' "$p" | while read -r b; do
+      sed -n 's/^index \([0-9a-f]*\)\.\.[0-9a-f]*.*/\1/p' "$p" | while read -r b; do
+        case "$b" in 0000000*) continue ;; esac
         git -C "$REPO" cat-file -e "$b" 2>/dev/null || printf '.\n'
       done
     done | wc -l | tr -d ' ')
@@ -107,8 +109,10 @@ if [ -n "$BASE_TAG" ]; then
   fi
 fi
 
-E=$(mktemp "${TMPDIR:-$PREFIX/tmp}/dsh-patch.XXXXXX") || die "无法创建临时文件"
-BAK=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/dsh-bak.XXXXXX") || die "无法创建备份目录"
+TMP_BASE="${TMPDIR:-${PREFIX:+$PREFIX/tmp}}"
+TMP_BASE="${TMP_BASE:-/tmp}"
+E=$(mktemp "$TMP_BASE/dsh-patch.XXXXXX") || die "无法创建临时文件"
+BAK=$(mktemp -d "$TMP_BASE/dsh-bak.XXXXXX") || die "无法创建备份目录"
 
 patch_files() { sed -n 's|^diff --git a/.* b/||p' "$1"; }
 
@@ -266,8 +270,7 @@ if [ "$WITH_ENV" -eq 1 ]; then
 
   PENTEST="$HOME/.dsh/profiles/web/node_modules/@howmp/dsh-pentest/lib/pentest.js"
   if [ -f "$PENTEST" ]; then
-    if python3 "$SELF_DIR/postpatch.py" "$REPO"
-bash "$SELF_DIR/patch-pentest.sh" 2>&1 | sed 's/^/  /'; then :; else say "  !! pentest 补丁失败"; fi
+    if bash "$SELF_DIR/patch-pentest.sh" 2>&1 | sed 's/^/  /'; then :; else say "  !! pentest 补丁失败"; fi
   else
     say "  --  pentest 插件未安装，跳过"
   fi

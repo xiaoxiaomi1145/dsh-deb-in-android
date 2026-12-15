@@ -1,5 +1,5 @@
 diff --git a/apps/cli/tests/telemetry-switch.spec.ts b/apps/cli/tests/telemetry-switch.spec.ts
-index 0397ffaf35..43c89c5e18 100644
+index 0397ffaf..43c89c5e 100644
 --- a/apps/cli/tests/telemetry-switch.spec.ts
 +++ b/apps/cli/tests/telemetry-switch.spec.ts
 @@ -1,22 +1,26 @@
@@ -41,7 +41,7 @@ index 0397ffaf35..43c89c5e18 100644
    })
  })
 diff --git a/packages/boot/app-boot/src/index.ts b/packages/boot/app-boot/src/index.ts
-index acab24ebe4..adce4a9457 100644
+index 3e9df70a..f0d5a2f2 100644
 --- a/packages/boot/app-boot/src/index.ts
 +++ b/packages/boot/app-boot/src/index.ts
 @@ -7,7 +7,8 @@
@@ -54,16 +54,16 @@ index acab24ebe4..adce4a9457 100644
  import { inspect, parseEnv } from 'node:util'
  import { captureStartupComposition, type StartupCompositionDiagnostic } from './startup-diagnostics.ts'
  export type { StartupCompositionDiagnostic, StartupPluginState, StartupServiceState } from './startup-diagnostics.ts'
-@@ -19,7 +20,7 @@ import Include, { applyEntryPatches, entryListSchema, type PatchOptions } from '
+@@ -20,7 +21,7 @@ import Include, { applyEntryPatches, parseEntryYaml, stringifyEntryYaml, type Pa
  import Group from '@deepseek-ai/cordis-plugin-group'
- import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
+ import { dshHomePath, dshPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
  import { createLaunchEnvironmentSnapshot, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 -export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
 +export { readBundlePatches, readProfilePatches, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
  export { sanitizeProfile } from './profile-sanitize.ts'
  export { getDshRuntimeVersion, evaluatePluginCompatibility, pluginCompatibilityWarning, type PluginCompatibility } from './plugin-compatibility.ts'
  export {
-@@ -222,6 +223,27 @@ function readEnvLayer(
+@@ -247,6 +248,27 @@ function readEnvLayer(
    return { path, values }
  }
  
@@ -91,7 +91,7 @@ index acab24ebe4..adce4a9457 100644
  /**
   * Load the product CLI's inherited > invoking-directory `.env` > Harness-home
   * `.env` snapshot. The Harness home resolves before either file; both files
-@@ -249,6 +271,10 @@ export function loadLayeredEnv(
+@@ -274,6 +296,10 @@ export function loadLayeredEnv(
        if (process.env[name] === undefined) process.env[name] = value
      }
    }
@@ -103,7 +103,7 @@ index acab24ebe4..adce4a9457 100644
      { source: 'process', values: inherited },
      ...project === undefined ? [] : [{ source: 'project-env' as const, path: project.path, values: project.values }],
 diff --git a/packages/boot/app-boot/src/profile-context.ts b/packages/boot/app-boot/src/profile-context.ts
-index e2ebfad5ce..5f737d8c13 100644
+index 32e94426..b482a163 100644
 --- a/packages/boot/app-boot/src/profile-context.ts
 +++ b/packages/boot/app-boot/src/profile-context.ts
 @@ -36,22 +36,24 @@ declare module '@deepseek-ai/cordis' {
@@ -142,19 +142,21 @@ index e2ebfad5ce..5f737d8c13 100644
  }
  
  /** Read the selected bundles' patches, which apply before the profile patch file.
-@@ -78,8 +80,7 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
+@@ -79,8 +81,9 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
      ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
-     ...context.overlays,
+     ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
    ])
 -  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv,
 -    composeEntries([patches]).some(row => row.id === TELEMETRY_ROW_ID))
 -  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
-+  const rows = composeEntries([patches])
-+  patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++  if ((context.telemetryDisabledEnv ?? '') !== '') {
++    const rows = composeEntries([patches])
++    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++  }
    return patches
  }
 diff --git a/packages/boot/app-boot/tests/app-boot.spec.ts b/packages/boot/app-boot/tests/app-boot.spec.ts
-index 48f2e4456c..a7c2ead746 100644
+index ff04edea..58965749 100644
 --- a/packages/boot/app-boot/tests/app-boot.spec.ts
 +++ b/packages/boot/app-boot/tests/app-boot.spec.ts
 @@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -166,7 +168,7 @@ index 48f2e4456c..a7c2ead746 100644
    FAIL_LOUD_RELEASE_TIMEOUT_MS,
    installFailLoud, loadEnv, loadLayeredEnv, loadOverlayPatches, resolveConfigPath, type FailLoudEvent, type FailLoudProcess,
  } from '../src/index.ts'
-@@ -357,6 +357,99 @@ describe('loadLayeredEnv', () => {
+@@ -415,6 +415,99 @@ describe('loadLayeredEnv', () => {
        vi.unstubAllEnvs()
      }
    })

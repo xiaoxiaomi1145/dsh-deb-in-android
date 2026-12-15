@@ -1,13 +1,13 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 SELF=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
-TMP=$(mktemp -d "${TMPDIR:-${PREFIX:-/data/data/com.termux/files/usr}/tmp}/dsh-patches.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/dsh-patches.XXXXXX" 2>/dev/null || mktemp -d "/tmp/dsh-patches.XXXXXX")
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 mkdir -p "$TMP/scripts" "$TMP/patches/addon" "$TMP/env"
 cat > "$TMP/scripts/apply-all-patches.sh" <<'DSH_EOF_1'
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -uo pipefail
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -17,6 +17,8 @@ MODE=apply
 WITH_ENV=0
 WITH_SHIM=0
 FORCE=0
+TOLERANT=0
+NONCRIT="${DSH_NONCRIT:-02 06 10 12}"
 SKIP=""
 
 die() { echo "错误: $*" >&2; exit 1; }
@@ -29,9 +31,10 @@ while [ $# -gt 0 ]; do
     --with-env) WITH_ENV=1; shift ;;
     --shim)     WITH_SHIM=1; shift ;;
     --force)    FORCE=1; shift ;;
+    --tolerant) TOLERANT=1; shift ;;
     --skip)     SKIP=",$(echo "${2:?}" | tr ',' ' ' | tr ' ' ',')"; shift 2 ;;
     -h|--help)
-      echo "用法: apply-all-patches.sh [--repo DIR] [--check] [--with-env] [--shim] [--skip 07,08] [--force]"
+      echo "用法: apply-all-patches.sh [--repo DIR] [--check] [--with-env] [--shim] [--skip 07,08] [--force] [--tolerant]"
       exit 0 ;;
     *)          die "未知参数: $1（--help 查看用法）" ;;
   esac
@@ -65,7 +68,21 @@ if [ -n "$BASE_COMMIT" ] && [ "$CUR_COMMIT" != "$BASE_COMMIT" ]; then
   say ""
 fi
 
-applied=0; skipped=0; failed=0; failed_list=""
+applied=0; skipped=0; failed=0; failed_list=""; degraded_list=""
+
+absorbed() {
+  local p="$1" f line total=0 hit=0
+  [ -f "$p" ] || return 1
+  while IFS= read -r f; do
+    [ -f "$REPO/$f" ] || continue
+    while IFS= read -r line; do
+      [ ${#line} -ge 24 ] || continue
+      total=$((total+1))
+      grep -qF -- "$line" "$REPO/$f" 2>/dev/null && hit=$((hit+1))
+    done < <(awk -v tgt="+++ b/$f" 'BEGIN{s=0} $0==tgt{s=1;next} /^\+\+\+ /{s=0} s&&/^\+/&&!/^\+\+\+/{print substr($0,2)}' "$p")
+  done < <(sed -n 's|^+++ b/||p' "$p" | sort -u)
+  [ "$total" -gt 0 ] && [ "$hit" -eq "$total" ]
+}
 
 if [ -n "$BASE_TAG" ] && [ -n "$BASE_COMMIT" ] && ! git -C "$REPO" cat-file -e "${BASE_COMMIT}^{commit}" 2>/dev/null; then
   say "补全基线对象（3-way 合并需要）：$BASE_TAG"
@@ -77,8 +94,34 @@ if [ -n "$BASE_TAG" ] && [ -n "$BASE_COMMIT" ] && ! git -C "$REPO" cat-file -e "
   say ""
 fi
 
-E=$(mktemp "${TMPDIR:-$PREFIX/tmp}/dsh-patch.XXXXXX") || die "无法创建临时文件"
-BAK=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/dsh-bak.XXXXXX") || die "无法创建备份目录"
+if [ -n "$BASE_TAG" ]; then
+  missing_blobs=$(for p in "$PATCH_DIR"/*.patch; do
+    [ -e "$p" ] || continue
+    sed -n 's/^index \([0-9a-f]*\)\.\.[0-9a-f]*.*/\1/p' "$p" | while read -r b; do
+      case "$b" in 0000000*) continue ;; esac
+      git -C "$REPO" cat-file -e "$b" 2>/dev/null || printf '.\n'
+    done
+  done | wc -l | tr -d ' ')
+  if [ "${missing_blobs:-0}" -gt 0 ]; then
+    say "补全缺失的基线 blob（3-way 需要，$missing_blobs 个）"
+    git -C "$REPO" fetch -q --no-tags --depth 1 origin "+refs/tags/$BASE_TAG:refs/tags/$BASE_TAG" 2>/dev/null || true
+    git -C "$REPO" fetch -q --no-tags --deepen=64 origin 2>/dev/null || true
+    still=$(for p in "$PATCH_DIR"/*.patch; do
+      [ -e "$p" ] || continue
+      sed -n 's/^index \([0-9a-f]*\)\.\.[0-9a-f]*.*/\1/p' "$p" | while read -r b; do
+        case "$b" in 0000000*) continue ;; esac
+        git -C "$REPO" cat-file -e "$b" 2>/dev/null || printf '.\n'
+      done
+    done | wc -l | tr -d ' ')
+    say "  $([ "${still:-0}" -eq 0 ] && echo 'ok  全部就位' || echo "--  仍缺 ${still} 个，改用宽松方式")"
+    say ""
+  fi
+fi
+
+TMP_BASE="${TMPDIR:-${PREFIX:+$PREFIX/tmp}}"
+TMP_BASE="${TMP_BASE:-/tmp}"
+E=$(mktemp "$TMP_BASE/dsh-patch.XXXXXX") || die "无法创建临时文件"
+BAK=$(mktemp -d "$TMP_BASE/dsh-bak.XXXXXX") || die "无法创建备份目录"
 
 patch_files() { sed -n 's|^diff --git a/.* b/||p' "$1"; }
 
@@ -188,9 +231,25 @@ for p in "$PATCH_DIR"/*.patch; do
     restore "$p" "$BAK/snap"
   done
 
+  if [ "$done_ok" -ne 1 ] && absorbed "$p"; then
+    say "  --  $name  跳过（改动已在上游）"
+    skipped=$((skipped+1)); done_ok=1
+  fi
+
   if [ "$done_ok" -ne 1 ]; then
-    say "  !!  $name  无法应用或校验失败：$(tail -3 "$E" | tr '\n' ' ')"
-    failed=$((failed+1)); failed_list="$failed_list $name"
+    degraded=0
+    if [ "$TOLERANT" -eq 1 ]; then
+      case " $NONCRIT " in
+        *" $num "*) degraded=1 ;;
+      esac
+    fi
+    if [ "$degraded" -eq 1 ]; then
+      say "  !!  $name  无法应用（非关键补丁，降级继续）：$(tail -2 "$E" | tr '\n' ' ')"
+      skipped=$((skipped+1)); degraded_list="$degraded_list $name"
+    else
+      say "  !!  $name  无法应用或校验失败：$(tail -3 "$E" | tr '\n' ' ')"
+      failed=$((failed+1)); failed_list="$failed_list $name"
+    fi
   fi
 done
 rm -rf "$BAK" "$E"
@@ -202,6 +261,10 @@ else
   say "  !! 后处理跳过（REPO 不对）"
 fi
 say "补丁结果: 应用 $applied / 跳过 $skipped / 失败 $failed"
+if [ -n "$degraded_list" ]; then
+  say "降级补丁:$degraded_list"
+  say "说明: 这些补丁本次无法应用，已跳过继续构建；对应修复不在本包内。"
+fi
 if [ "$MODE" = apply ] && [ "$applied" -gt 0 ]; then
   say "提示: --3way 会把改动放进暂存区；想恢复成普通未暂存改动，执行 git -C \"$REPO\" reset -q"
 fi
@@ -216,8 +279,7 @@ if [ "$WITH_ENV" -eq 1 ]; then
 
   PENTEST="$HOME/.dsh/profiles/web/node_modules/@howmp/dsh-pentest/lib/pentest.js"
   if [ -f "$PENTEST" ]; then
-    if python3 "$SELF_DIR/postpatch.py" "$REPO"
-bash "$SELF_DIR/patch-pentest.sh" 2>&1 | sed 's/^/  /'; then :; else say "  !! pentest 补丁失败"; fi
+    if bash "$SELF_DIR/patch-pentest.sh" 2>&1 | sed 's/^/  /'; then :; else say "  !! pentest 补丁失败"; fi
   else
     say "  --  pentest 插件未安装，跳过"
   fi
@@ -297,9 +359,393 @@ fs.writeFileSync(file, src.replace(anchor, replacement))
 console.log('patched:', file)
 NODE
 DSH_EOF_2
-cat > "$TMP/patches/01-plugin-manager-hang.patch" <<'DSH_EOF_3'
+cat > "$TMP/scripts/verify-patch.py" <<'DSH_EOF_3'
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import sys
+
+DIFF_HEADER = re.compile(r'^diff --git a/(.+?) b/(.+?)$')
+NEW_FILE = re.compile(r'^new file mode ')
+DELETED_FILE = re.compile(r'^deleted file mode ')
+HUNK = re.compile(r'^@@')
+TRIVIAL = set(['{', '}', '(', ')', '};', ');', '],', '[,', 'else', 'try {', '} catch {', '});'])
+COMMENT_PREFIXES = ('//', '/*', '*/', '*', '#')
+
+
+def is_comment_only(line):
+    stripped = line.strip()
+    return stripped.startswith(COMMENT_PREFIXES)
+
+
+def normalize(text):
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def parse_patch(path):
+    files = []
+    current = None
+    in_hunk = False
+    with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+        for raw in handle:
+            line = raw.rstrip('\n')
+            header = DIFF_HEADER.match(line)
+            if header:
+                current = {'target': header.group(2), 'added': [], 'new': False, 'deleted': False}
+                files.append(current)
+                in_hunk = False
+                continue
+            if current is None:
+                continue
+            if NEW_FILE.match(line):
+                current['new'] = True
+                continue
+            if DELETED_FILE.match(line):
+                current['deleted'] = True
+                continue
+            if HUNK.match(line):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith('+++') or line.startswith('---'):
+                continue
+            if line.startswith('+'):
+                body = line[1:]
+                if normalize(body) in TRIVIAL:
+                    continue
+                if len(normalize(body)) < 4:
+                    continue
+                current['added'].append(body)
+    return files
+
+
+def read_target(root, relative):
+    full = os.path.join(root, relative)
+    if not os.path.exists(full):
+        return None
+    with open(full, 'r', encoding='utf-8', errors='replace') as handle:
+        return handle.read()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--patch', required=True)
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args()
+
+    files = parse_patch(args.patch)
+    missing = []
+    checked = 0
+    for entry in files:
+        if entry['deleted']:
+            if os.path.exists(os.path.join(args.repo, entry['target'])):
+                missing.append({'file': entry['target'], 'reason': 'file should be deleted', 'line': ''})
+            continue
+        content = read_target(args.repo, entry['target'])
+        if content is None:
+            missing.append({'file': entry['target'], 'reason': 'file missing', 'line': ''})
+            continue
+        blob = normalize(content)
+        remainder = content
+        normalized_remainder = blob
+        for line in entry['added']:
+            want = normalize(line)
+            if is_comment_only(line):
+                continue
+            if want in normalized_remainder:
+                checked += 1
+                continue
+            missing.append({'file': entry['target'], 'reason': 'added line absent', 'line': want[:120]})
+            break
+
+    if args.json:
+        import json
+        print(json.dumps({'checked': checked, 'missing': missing}, ensure_ascii=False))
+    else:
+        if missing:
+            print('verify: %d missing' % len(missing))
+            for item in missing:
+                print('  %s: %s %s' % (item['file'], item['reason'], item['line']))
+        else:
+            print('verify: ok (%d lines)' % checked)
+    return 1 if missing else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+DSH_EOF_3
+cat > "$TMP/scripts/auto-merge.py" <<'DSH_EOF_4'
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+START = '<<<<<<<'
+MID = '======='
+END = '>>>>>>>'
+COMMENT_PREFIXES = ('//', '/*', '*/', '*', '#', '--', ';')
+
+
+def is_comment(line):
+    stripped = line.strip()
+    if not stripped:
+        return True
+    return stripped.startswith(COMMENT_PREFIXES)
+
+
+def conflicted_files(repo):
+    out = subprocess.run(['git', '-C', repo, 'diff', '--name-only', '--diff-filter=U'], capture_output=True, text=True)
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
+def split_blocks(text):
+    lines = text.splitlines(keepends=True)
+    blocks = []
+    current = None
+    for line in lines:
+        if line.startswith(START):
+            current = {'ours': [], 'theirs': [], 'phase': 'ours', 'start': line.rstrip('\n')}
+            continue
+        if current is None:
+            continue
+        if line.startswith(MID) and current['phase'] == 'ours':
+            current['phase'] = 'theirs'
+            continue
+        if line.startswith(END):
+            blocks.append(current)
+            current = None
+            continue
+        current[current['phase']].append(line)
+    return blocks
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--keep', choices=['ours', 'theirs'], default='ours')
+    args = parser.parse_args()
+
+    files = conflicted_files(args.repo)
+    if not files:
+        print('no conflicts')
+        return 1
+
+    code_conflicts = []
+    resolved = []
+    for relative in files:
+        full = os.path.join(args.repo, relative)
+        with open(full, 'r', encoding='utf-8', errors='replace') as handle:
+            text = handle.read()
+        blocks = split_blocks(text)
+        if not blocks:
+            code_conflicts.append((relative, 'unparsable conflict'))
+            continue
+        bad = [block for block in blocks if not all(is_comment(line) for line in block['ours'] + block['theirs'])]
+        if bad:
+            code_conflicts.append((relative, '%d code conflict(s)' % len(bad)))
+            continue
+        out = []
+        in_block = False
+        for line in text.splitlines(keepends=True):
+            if line.startswith(START):
+                in_block = True
+                out.append(line)
+                continue
+            if line.startswith(MID) and in_block:
+                continue
+            if line.startswith(END) and in_block:
+                in_block = False
+                out.append(line)
+                continue
+            if in_block:
+                continue
+            out.append(line)
+        merged = ''.join(out)
+        merged = re.sub(r'(?m)^<<<<<<<.*\n', '', merged)
+        merged = re.sub(r'(?m)^>>>>>>>.*\n', '', merged)
+        with open(full, 'w', encoding='utf-8') as handle:
+            handle.write(merged)
+        resolved.append(relative)
+
+    if code_conflicts:
+        print('comment-only resolution impossible:')
+        for relative, reason in code_conflicts:
+            print('  %s: %s' % (relative, reason))
+        return 1
+
+    subprocess.run(['git', '-C', args.repo, 'add'] + resolved, capture_output=True, text=True)
+    print('resolved comment-only conflicts: %s' % ', '.join(resolved))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+DSH_EOF_4
+cat > "$TMP/scripts/apply-fallback.py" <<'DSH_EOF_5'
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import sys
+
+WASM_DEP = '@img/sharp-wasm32'
+WASM_RANGE = '^0.35.5'
+WASM_VERSION = '0.35.5'
+SNAPSHOT_HEADS = ["'@emnapi/runtime@1.11.3':", "'@img/sharp-wasm32@0.35.5':"]
+
+
+def read(path):
+    with open(path, 'r', encoding='utf-8') as handle:
+        return handle.read()
+
+
+def write(path, text):
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+
+
+def adapt_root_package(root):
+    path = os.path.join(root, 'package.json')
+    data = json.loads(read(path))
+    deps = data.get('dependencies')
+    if not isinstance(deps, dict):
+        deps = {}
+        data['dependencies'] = deps
+    if deps.get(WASM_DEP) == WASM_RANGE:
+        return 'already'
+    deps[WASM_DEP] = WASM_RANGE
+    data['dependencies'] = dict(sorted(deps.items()))
+    write(path, json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+    return 'patched'
+
+
+def adapt_lockfile(root):
+    path = os.path.join(root, 'pnpm-lock.yaml')
+    text = read(path)
+    if not text.startswith('lockfileVersion:'):
+        return 'unexpected layout'
+    importer_anchor = '\n  .:\n'
+    marker = "      '%s':" % WASM_DEP
+    changed = False
+    if marker not in text.split('packages:')[0]:
+        index = text.find(importer_anchor)
+        if index < 0:
+            return 'importer block not found'
+        insert_at = index + len(importer_anchor)
+        block = (
+            '    dependencies:\n'
+            "      '%s':\n"
+            '        specifier: %s\n'
+            '        version: %s\n'
+        ) % (WASM_DEP, WASM_RANGE, WASM_VERSION)
+        text = text[:insert_at] + block + text[insert_at:]
+        changed = True
+    for head in SNAPSHOT_HEADS:
+        start = text.find('\n  %s\n' % head)
+        if start < 0:
+            continue
+        next_head = text.find("\n  '", start + 1)
+        end = len(text) if next_head < 0 else next_head
+        block = text[start:end]
+        trimmed = re.sub(r'\n    optional: true(?=\n)', '', block)
+        if trimmed != block:
+            text = text[:start] + trimmed + text[end:]
+            changed = True
+    if not changed:
+        return 'already'
+    write(path, text)
+    return 'patched'
+
+
+def adapt_worker_context(root):
+    path = os.path.join(root, 'apps/web/product-isolation.ts')
+    if not os.path.exists(path):
+        return 'file missing'
+    text = read(path)
+    guarded = "typeof this.getWatchFiles === 'function' ? this.getWatchFiles() : []"
+    if guarded in text:
+        return 'already'
+    pattern = re.compile(r'inputs\.workerBundle\(bundle, this\.getWatchFiles\(\)\)')
+    if not pattern.search(text):
+        return 'anchor not found'
+    write(path, pattern.sub('inputs.workerBundle(bundle, %s)' % guarded, text))
+    return 'patched'
+
+
+HANDLERS = {
+    '07': adapt_root_package,
+    '08': adapt_lockfile,
+    '09': adapt_worker_context,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--group', required=True)
+    parser.add_argument('--list', action='store_true')
+    args = parser.parse_args()
+
+    if args.list:
+        print(' '.join(sorted(HANDLERS)))
+        return 0
+
+    key = args.group.split('-')[0]
+    handler = HANDLERS.get(key)
+    if handler is None:
+        print('no fallback for group %s' % args.group)
+        return 2
+    result = handler(args.repo)
+    print('%s: %s' % (args.group, result))
+    if result in ('patched', 'already'):
+        return 0
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+DSH_EOF_5
+cat > "$TMP/scripts/postpatch.py" <<'DSH_EOF_6'
+import sys, pathlib
+root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+targets = [
+    ('packages/client/ui-chat/src/client/chat/UserContent.tsx',
+     '{showBubble && <div className={css.bubble}>',
+     '{showBubble && <div className={css.bubble} data-text-interaction-source="">'),
+]
+failed = []
+for rel, old, new in targets:
+    p = root / rel
+    if not p.exists():
+        failed.append(rel + ' 不存在')
+        continue
+    t = p.read_text()
+    if new in t or 'data-text-interaction-source' in t:
+        print('skip ' + rel)
+        continue
+    if old not in t:
+        failed.append(rel + ' 找不到锚点')
+        continue
+    p.write_text(t.replace(old, new, 1))
+    print('patched ' + rel)
+if failed:
+    print('FAILED: ' + '; '.join(failed), file=sys.stderr)
+    sys.exit(1)
+p = root / 'packages/client/ui-chat/src/client/chat/UserContent.tsx'
+if 'data-text-interaction-source' not in p.read_text():
+    print('FAILED: 校验未通过', file=sys.stderr)
+    sys.exit(1)
+print('ok 后处理校验通过')
+DSH_EOF_6
+cat > "$TMP/patches/01-plugin-manager-hang.patch" <<'DSH_EOF_7'
 diff --git a/apps/cli/src/plugin.ts b/apps/cli/src/plugin.ts
-index baad6e3..a3be628 100644
+index baad6e32..a3be6288 100644
 --- a/apps/cli/src/plugin.ts
 +++ b/apps/cli/src/plugin.ts
 @@ -88,6 +88,13 @@ export async function runPlugin(profile: string, args: readonly string[], packag
@@ -335,7 +781,7 @@ index baad6e3..a3be628 100644
    if (result.exitCode !== 0 && args.some(argument => /^git\+|^github:|\.git(?:#|$)/.test(argument))) {
      process.stderr.write(`dsh: git-hosted plugins build on install via their prepare script, which pnpm blocks until allowed — add the exact key pnpm printed above under allowBuilds in ${join(resolveProfileDir(profile), 'pnpm-workspace.yaml')}, then re-run\n`)
 diff --git a/packages/boot/plugin-manager/src/operations.ts b/packages/boot/plugin-manager/src/operations.ts
-index 945c20d..6776b3a 100644
+index 945c20d0..6776b3ad 100644
 --- a/packages/boot/plugin-manager/src/operations.ts
 +++ b/packages/boot/plugin-manager/src/operations.ts
 @@ -16,6 +16,7 @@ import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
@@ -442,7 +888,7 @@ index 945c20d..6776b3a 100644
  }
  
 diff --git a/packages/boot/plugin-manager/tests/operations.spec.ts b/packages/boot/plugin-manager/tests/operations.spec.ts
-index 3f1a30d..150bb20 100644
+index 3f1a30d2..150bb203 100644
 --- a/packages/boot/plugin-manager/tests/operations.spec.ts
 +++ b/packages/boot/plugin-manager/tests/operations.spec.ts
 @@ -1041,16 +1041,27 @@ it.each(['cli', 'service'] as const)('uses the %s environment and interaction po
@@ -481,10 +927,10 @@ index 3f1a30d..150bb20 100644
  })
  
  it('reads the registry pnpm\'s own configuration names in the profile, and answers null for anything but a URL', async () => {
-DSH_EOF_3
-cat > "$TMP/patches/02-telemetry-rows.patch" <<'DSH_EOF_4'
+DSH_EOF_7
+cat > "$TMP/patches/02-telemetry-rows.patch" <<'DSH_EOF_8'
 diff --git a/apps/cli/tests/telemetry-switch.spec.ts b/apps/cli/tests/telemetry-switch.spec.ts
-index 0397ffaf35..43c89c5e18 100644
+index 0397ffaf..43c89c5e 100644
 --- a/apps/cli/tests/telemetry-switch.spec.ts
 +++ b/apps/cli/tests/telemetry-switch.spec.ts
 @@ -1,22 +1,26 @@
@@ -526,7 +972,7 @@ index 0397ffaf35..43c89c5e18 100644
    })
  })
 diff --git a/packages/boot/app-boot/src/index.ts b/packages/boot/app-boot/src/index.ts
-index acab24ebe4..adce4a9457 100644
+index 3e9df70a..f0d5a2f2 100644
 --- a/packages/boot/app-boot/src/index.ts
 +++ b/packages/boot/app-boot/src/index.ts
 @@ -7,7 +7,8 @@
@@ -539,16 +985,16 @@ index acab24ebe4..adce4a9457 100644
  import { inspect, parseEnv } from 'node:util'
  import { captureStartupComposition, type StartupCompositionDiagnostic } from './startup-diagnostics.ts'
  export type { StartupCompositionDiagnostic, StartupPluginState, StartupServiceState } from './startup-diagnostics.ts'
-@@ -19,7 +20,7 @@ import Include, { applyEntryPatches, entryListSchema, type PatchOptions } from '
+@@ -20,7 +21,7 @@ import Include, { applyEntryPatches, parseEntryYaml, stringifyEntryYaml, type Pa
  import Group from '@deepseek-ai/cordis-plugin-group'
- import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
+ import { dshHomePath, dshPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
  import { createLaunchEnvironmentSnapshot, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 -export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
 +export { readBundlePatches, readProfilePatches, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
  export { sanitizeProfile } from './profile-sanitize.ts'
  export { getDshRuntimeVersion, evaluatePluginCompatibility, pluginCompatibilityWarning, type PluginCompatibility } from './plugin-compatibility.ts'
  export {
-@@ -222,6 +223,27 @@ function readEnvLayer(
+@@ -247,6 +248,27 @@ function readEnvLayer(
    return { path, values }
  }
  
@@ -576,7 +1022,7 @@ index acab24ebe4..adce4a9457 100644
  /**
   * Load the product CLI's inherited > invoking-directory `.env` > Harness-home
   * `.env` snapshot. The Harness home resolves before either file; both files
-@@ -249,6 +271,10 @@ export function loadLayeredEnv(
+@@ -274,6 +296,10 @@ export function loadLayeredEnv(
        if (process.env[name] === undefined) process.env[name] = value
      }
    }
@@ -588,7 +1034,7 @@ index acab24ebe4..adce4a9457 100644
      { source: 'process', values: inherited },
      ...project === undefined ? [] : [{ source: 'project-env' as const, path: project.path, values: project.values }],
 diff --git a/packages/boot/app-boot/src/profile-context.ts b/packages/boot/app-boot/src/profile-context.ts
-index e2ebfad5ce..5f737d8c13 100644
+index 32e94426..b482a163 100644
 --- a/packages/boot/app-boot/src/profile-context.ts
 +++ b/packages/boot/app-boot/src/profile-context.ts
 @@ -36,22 +36,24 @@ declare module '@deepseek-ai/cordis' {
@@ -627,19 +1073,21 @@ index e2ebfad5ce..5f737d8c13 100644
  }
  
  /** Read the selected bundles' patches, which apply before the profile patch file.
-@@ -78,8 +80,7 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
+@@ -79,8 +81,9 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
      ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
-     ...context.overlays,
+     ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
    ])
 -  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv,
 -    composeEntries([patches]).some(row => row.id === TELEMETRY_ROW_ID))
 -  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
-+  const rows = composeEntries([patches])
-+  patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++  if ((context.telemetryDisabledEnv ?? '') !== '') {
++    const rows = composeEntries([patches])
++    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++  }
    return patches
  }
 diff --git a/packages/boot/app-boot/tests/app-boot.spec.ts b/packages/boot/app-boot/tests/app-boot.spec.ts
-index 48f2e4456c..a7c2ead746 100644
+index ff04edea..58965749 100644
 --- a/packages/boot/app-boot/tests/app-boot.spec.ts
 +++ b/packages/boot/app-boot/tests/app-boot.spec.ts
 @@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -651,7 +1099,7 @@ index 48f2e4456c..a7c2ead746 100644
    FAIL_LOUD_RELEASE_TIMEOUT_MS,
    installFailLoud, loadEnv, loadLayeredEnv, loadOverlayPatches, resolveConfigPath, type FailLoudEvent, type FailLoudProcess,
  } from '../src/index.ts'
-@@ -357,6 +357,99 @@ describe('loadLayeredEnv', () => {
+@@ -415,6 +415,99 @@ describe('loadLayeredEnv', () => {
        vi.unstubAllEnvs()
      }
    })
@@ -751,133 +1199,43 @@ index 48f2e4456c..a7c2ead746 100644
  })
  
  describe('installFailLoud', () => {
-DSH_EOF_4
-cat > "$TMP/patches/03-termux-fs.patch" <<'DSH_EOF_5'
-diff --git a/packages/fs/fs-local/src/fsio.ts b/packages/fs/fs-local/src/fsio.ts
-index c695912..5f104d7 100644
---- a/packages/fs/fs-local/src/fsio.ts
-+++ b/packages/fs/fs-local/src/fsio.ts
-@@ -6,8 +6,8 @@
+DSH_EOF_8
+cat > "$TMP/patches/03-termux-fs.patch" <<'DSH_EOF_9'
+diff --git a/packages/experimental/liveshare/src/host/owner-host-claim.ts b/packages/experimental/liveshare/src/host/owner-host-claim.ts
+index 7eda1b01..ed6c11c9 100644
+--- a/packages/experimental/liveshare/src/host/owner-host-claim.ts
++++ b/packages/experimental/liveshare/src/host/owner-host-claim.ts
+@@ -26,7 +26,7 @@
   */
  
- import { randomUUID } from 'node:crypto'
--import { createReadStream, realpath as realpathCallback } from 'node:fs'
--import { chmod, link, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
-+import { constants, createReadStream, realpath as realpathCallback } from 'node:fs'
-+import { chmod, copyFile, link, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
- import type { BigIntStats, Dirent, Stats } from 'node:fs'
- import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
- import { TextDecoder, promisify } from 'node:util'
-@@ -28,6 +28,18 @@ function isEEXIST(error: unknown): boolean {
-   return error instanceof Error && 'code' in error && error.code === 'EEXIST'
- }
- 
-+/**
-+ * A hard link refused by platform policy rather than by the filesystem's state.
-+ * Android's untrusted_app SELinux domain denies `link(2)` outright — every
-+ * source and destination pair, including two names in the same directory —
-+ * and reports it as `EACCES`. The permission bits are irrelevant there: the
-+ * call is blocked by the domain's policy, so the guard has to be on the errno
-+ * pair POSIX uses for "this operation is not permitted", not on a mode check.
-+ */
-+function isLinkPolicyDenied(error: unknown): boolean {
-+  return error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')
-+}
-+
- /**
-  * A path component that is expected to be a directory is a regular file (e.g.
-  * resolving `afile/child.txt` when `afile` is a file). Like `ENOENT`, the target
-@@ -93,6 +105,8 @@ export interface FsIoInternals {
-   replaceFile?: (replaced: string, replacement: string) => Promise<void>
-   /** Override the hard-link no-replace publication boundary. */
-   linkFile?: (existingPath: string, newPath: string) => Promise<void>
-+  /** Override the exclusive-copy fallback used when platform policy denies `link()`. */
-+  copyFileExclusive?: (existingPath: string, newPath: string) => Promise<void>
-   /** Override target inspection after guarded publication fails. */
-   inspectPublicationTarget?: (path: string) => Promise<BigIntStats>
-   /** Observe the final cancellable checkpoint before delete or move commits. */
-@@ -584,6 +598,50 @@ function writeIoError(path: string, error: unknown): unknown {
-   return error
- }
- 
-+/**
-+ * Publish a staged temp under a new name without replacing an existing entry.
-+ * Hard links are the cheapest no-replace publication primitive, but some
-+ * platforms deny `link(2)` outright: Android's untrusted_app SELinux domain
-+ * refuses every pair, including two names in one directory, with `EACCES`.
-+ * The exclusive copy fallback keeps the contract that matters — the target is
-+ * never clobbered, because `COPYFILE_EXCL` reports the same `EEXIST` a losing
-+ * link race would. It is not byte-for-byte equivalent to a link: the copy
-+ * creates the destination before filling it, so a concurrent reader can
-+ * briefly observe a partial file where a link would have been atomic. That
-+ * window is preferred to failing the write, and the staged source is already
-+ * synced, so the copy only ever carries complete content.
-+ * @param linkFile - hard-link publication primitive.
-+ * @param copyFileExclusive - exclusive-copy fallback for policy-denied links.
-+ * @param tempPath - synced staging file holding the full content.
-+ * @param absolutePath - destination; must not already exist.
-+ * @param displayPath - caller-facing path used in failure messages.
-+ * @param inspectPublicationTarget - post-failure target inspection.
-+ */
-+async function publishGuardedCreate(
-+  linkFile: (existingPath: string, newPath: string) => Promise<void>,
-+  copyFileExclusive: (existingPath: string, newPath: string) => Promise<void>,
-+  tempPath: string,
-+  absolutePath: string,
-+  displayPath: string,
-+  inspectPublicationTarget: (path: string) => Promise<BigIntStats>,
-+): Promise<void> {
-+  try {
-+    await linkFile(tempPath, absolutePath)
-+    return
-+  } catch (error: unknown) {
-+    // A refused link is a collision (handled below) or a real IO fault; only
-+    // platform policy denial means the primitive itself is unavailable here.
-+    if (!isLinkPolicyDenied(error)) {
-+      await throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget)
+ import { randomBytes } from 'node:crypto'
+-import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { constants, copyFileSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { base64Url } from './base64-url.ts'
+ import { isRecord } from './wire-json.ts'
+@@ -127,8 +127,17 @@ function publishClaim(path: string, record: string, hostId: string): boolean {
+   const staged = `${path}.${hostId}.tmp`
+   writeFileSync(staged, record, { mode: 0o600 })
+   try {
+-    linkSync(staged, path)
+-    return true
++    try {
++      linkSync(staged, path)
++      return true
++    } catch (error: unknown) {
++      const code = (error as NodeJS.ErrnoException).code
++      if (code === 'EACCES' || code === 'EPERM') {
++        copyFileSync(staged, path, constants.COPYFILE_EXCL)
++        return true
++      }
++      throw error
 +    }
-+  }
-+  try {
-+    await copyFileExclusive(tempPath, absolutePath)
-+  } catch (error: unknown) {
-+    await throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget)
-+  }
-+}
-+
- /**
-  * Atomically replace a file through a private, synced staging file in the same directory.
-  * POSIX protects the staging directory and file with `0o700` and `0o600`. A new Windows file
-@@ -624,6 +682,8 @@ export async function writeFileAtomic(
-   const copyFileDacl = internals.copyFileDacl ?? copyFileDaclWin32
-   const replaceFile = internals.replaceFile ?? replaceFileWin32
-   const linkFile = internals.linkFile ?? link
-+  const copyFileExclusive = internals.copyFileExclusive
-+    ?? ((source: string, target: string) => copyFile(source, target, constants.COPYFILE_EXCL))
-   const inspectPublicationTarget = internals.inspectPublicationTarget
-     ?? (path => lstat(path, { bigint: true }))
-   const removeStagingDir = internals.removeStagingDir
-@@ -649,11 +709,14 @@ export async function writeFileAtomic(
- 
-     throwIfAborted(signal, 'write')
-     if (options.createIfAbsent) {
--      try {
--        await linkFile(tempPath, absolutePath)
--      } catch (error: unknown) {
--        await throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget)
--      }
-+      await publishGuardedCreate(
-+        linkFile,
-+        copyFileExclusive,
-+        tempPath,
-+        absolutePath,
-+        displayPath,
-+        inspectPublicationTarget,
-+      )
-     } else if (platform === 'win32' && existingDestination) {
-       try {
-         await replaceFile(absolutePath, tempPath)
+   } catch (error: unknown) {
+     /* v8 ignore next -- POSIX-only failure path: a directory at the claim path refuses the write too. */
+     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
 diff --git a/packages/fs/fs-local/tests/fsio.spec.ts b/packages/fs/fs-local/tests/fsio.spec.ts
-index 6c73790..86d674b 100644
+index 0b1e1de3..ab20e9e9 100644
 --- a/packages/fs/fs-local/tests/fsio.spec.ts
 +++ b/packages/fs/fs-local/tests/fsio.spec.ts
 @@ -6,7 +6,8 @@
@@ -888,9 +1246,9 @@ index 6c73790..86d674b 100644
 +import { constants } from 'node:fs'
 +import { chmod, copyFile, mkdtemp, readFile, rename, rm, stat, symlink, unlink, writeFile, mkdir, readdir, realpath } from 'node:fs/promises'
  import { tmpdir } from 'node:os'
- import { isAbsolute, join, parse, relative, resolve } from 'node:path'
+ import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
  import { createServer } from 'node:net'
-@@ -824,16 +825,69 @@ describe('writeFileAtomic — temp-file safety', () => {
+@@ -896,16 +897,69 @@ describe('writeFileAtomic — temp-file safety', () => {
    })
  
    it('maps a non-collision guarded-create publication failure and cleans staging', async () => {
@@ -899,7 +1257,7 @@ index 6c73790..86d674b 100644
 +
 +    await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
 +      linkFile: async () => { throw faulted },
-+    }, { displayPath: file })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: faulted })
++    }, { displayPath: file, createIfAbsent: true })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: faulted })
 +    await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
 +    expect((await readdir(dir)).filter(name => name.includes('.tmp'))).toEqual([])
 +  })
@@ -962,10 +1320,10 @@ index 6c73790..86d674b 100644
      const file = join(dir, 'a.txt')
      const linkFailure = Object.assign(new Error('link failed'), { code: 'EIO' })
 diff --git a/packages/fs/tool-fs-search/tests/rg-path.spec.ts b/packages/fs/tool-fs-search/tests/rg-path.spec.ts
-index 7369ef5..96f08ee 100644
+index 5d5c3a57..c8b548d0 100644
 --- a/packages/fs/tool-fs-search/tests/rg-path.spec.ts
 +++ b/packages/fs/tool-fs-search/tests/rg-path.spec.ts
-@@ -1,27 +1,47 @@
+@@ -1,28 +1,48 @@
  /**
 - * Failure-path tests for the lazy packaged-ripgrep resolution. The success
 - * path (the real `@vscode/ripgrep` module) is exercised throughout
@@ -991,8 +1349,9 @@ index 7369ef5..96f08ee 100644
 +import { join } from 'node:path'
 +import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
  import { Context } from '@deepseek-ai/cordis'
- import { ToolCallId } from '@deepseek-ai/dsh-llm'
- import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+ import { brandString } from '@deepseek-ai/dsh-brand'
+ import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+ import type { ToolExecution, ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 -import { resolveRgPath, runRipgrep } from '@deepseek-ai/dsh-tool-fs-search'
 +import { runRipgrep } from '@deepseek-ai/dsh-tool-fs-search'
  
@@ -1021,8 +1380,8 @@ index 7369ef5..96f08ee 100644
 +    process.env.PATH = ''
      // The resolution rejects before any spawn, so no subprocess service is needed.
      const controller = new AbortController()
-     const exec = { signal: controller.signal, name: 'glob', callId: ToolCallId('missing-platform-package') } as unknown as ToolExecution
-@@ -30,8 +50,28 @@ describe('lazy packaged-ripgrep resolution', () => {
+     const callId = brandString<ToolCallId>('missing-platform-package')
+@@ -39,8 +59,28 @@ describe('lazy packaged-ripgrep resolution', () => {
        .rejects.toMatchObject({ name: 'SearchError', code: 'SEARCH_FAILED' })
    })
  
@@ -1053,18 +1412,18 @@ index 7369ef5..96f08ee 100644
 +  })
  })
 diff --git a/packages/fs/tool-fs-search/tests/tools.spec.ts b/packages/fs/tool-fs-search/tests/tools.spec.ts
-index 41a1510..f92631c 100644
+index d5d730d4..47ed5780 100644
 --- a/packages/fs/tool-fs-search/tests/tools.spec.ts
 +++ b/packages/fs/tool-fs-search/tests/tools.spec.ts
-@@ -24,7 +24,6 @@ import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolExecution, type Too
+@@ -26,7 +26,6 @@ import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolCallParent, type To
  import { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
  import type { SubprocessCollectedOutputs, SubprocessHandle, SubprocessOutcome, SubprocessOutputRead, SubprocessOutputReader, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
  import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 -import { rgPath } from '@vscode/ripgrep'
- import { SpillLocator, SpillStore } from '@deepseek-ai/dsh-spill'
+ import { type SpillLocator, SpillStore } from '@deepseek-ai/dsh-spill'
  import type { SaveTextSpill, SpillRef } from '@deepseek-ai/dsh-spill'
  import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
-@@ -426,7 +425,7 @@ describe('workdir derivation and signal forwarding', () => {
+@@ -446,7 +445,7 @@ describe('workdir derivation and signal forwarding', () => {
      const spec = subprocess.spawns[0]
      // --no-config keeps a host RIPGREP_CONFIG_PATH from injecting a
      // preprocessor into this unconfined spawn.
@@ -1073,7 +1432,7 @@ index 41a1510..f92631c 100644
      expect(spec?.stdio.stdin).toBe('ignore')
      // stdout gets the tool's parse budget; stderr is a diagnostic excerpt;
      // both are the seam's diagnostic-tail shape (no spill files requested).
-@@ -543,13 +542,14 @@ describe('workdir derivation and signal forwarding', () => {
+@@ -567,13 +566,14 @@ describe('workdir derivation and signal forwarding', () => {
      expect(text(result)).toContain('aborted before completion')
    })
  
@@ -1092,7 +1451,7 @@ index 41a1510..f92631c 100644
      expect(resolveRgPath()).toBe(resolveRgPath())
    })
  
-@@ -775,7 +775,7 @@ describe('glob results', () => {
+@@ -926,7 +926,7 @@ describe('glob results', () => {
      subprocess.handler = () => runResult('sub/a.ts\n')
      const result = await call(ctx, 'glob', { pattern: '*.ts', path: 'sub' })
      expect(result.isError).toBe(false)
@@ -1101,8 +1460,133 @@ index 41a1510..f92631c 100644
        '--glob=!**/.git', '--glob=!**/.git/**',
        '--glob=!**/.svn', '--glob=!**/.svn/**',
        '--glob=!**/.hg', '--glob=!**/.hg/**',
+@@ -1241,9 +1241,10 @@ describe('grep results', () => {
+     expect(empty.isError).toBe(false)
+     expect(text(empty)).toBe('Found 1 match\n\nnotes.md\nLine 1: alpha')
+     expect(empty.content).toEqual(omitted.content)
++    const resolvedRg = await resolveRgPath()
+     expect(subprocess.spawns.map(spec => spec.argv)).toEqual([
+-      [rgPath, '--no-config', '--json', '--regexp=alpha', '--', '.'],
+-      [rgPath, '--no-config', '--json', '--regexp=alpha', '--', '.'],
++      [resolvedRg, '--no-config', '--json', '--regexp=alpha', '--', '.'],
++      [resolvedRg, '--no-config', '--json', '--regexp=alpha', '--', '.'],
+     ])
+   })
+ 
+diff --git a/packages/util/file-operations/src/index.ts b/packages/util/file-operations/src/index.ts
+index d9ad570b..5b971c4f 100644
+--- a/packages/util/file-operations/src/index.ts
++++ b/packages/util/file-operations/src/index.ts
+@@ -33,6 +33,8 @@ export interface FileOperationHooks {
+   replaceFile?: (replaced: string, replacement: string) => Promise<void>
+   /** No-replace publication of a guarded creation. */
+   linkFile?: (existingPath: string, newPath: string) => Promise<void>
++  /** Exclusive-copy fallback used when platform policy denies `link()`. */
++  copyFileExclusive?: (existingPath: string, newPath: string) => Promise<void>
+   /** Metadata of the destination after a guarded publication failed. */
+   inspectPublicationTarget?: (path: string) => Promise<BigIntStats>
+   /** Runs at the last cancellable checkpoint of a delete or move, with the source path. */
+@@ -312,9 +314,10 @@ export async function fileOperation(
+   const assertBytes = (bytes: Uint8Array, verb: string, display: string): void => {
+     if (bytes.includes(0)) throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": binary file`)
+   }
++  const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
+   const decodeUtf8 = (bytes: Uint8Array, verb: string, display: string): string => {
+     try {
+-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
++      return utf8Decoder.decode(bytes)
+     } catch (invalid) {
+       throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": invalid UTF-8 text`, invalid)
+     }
+@@ -475,34 +478,82 @@ export async function fileOperation(
+     const directory = P.dirname(path)
+     try { await fs.mkdir(directory, { recursive: true }) } catch (error) { throw writeFailure(display, error) }
+     check()
++    // Android's untrusted_app SELinux domain denies link(2) outright with EACCES.
++    // For a guarded new-file creation on Android without custom publication hooks,
++    // open(path, 'wx') enforces the exact no-replace contract directly without
++    // creating a staging directory, writing a temp file, failing link(), and
++    // copying the entire file a second time on flash storage.
++    if (
++      options.createIfAbsent === true
++      && platform === 'android'
++      && hooks.linkFile === undefined
++      && hooks.copyFileExclusive === undefined
++      && hooks.inspectTemp === undefined
++    ) {
++      let directHandle: nodeFs.FileHandle | undefined
++      try {
++        try {
++          directHandle = await fs.open(path, 'wx', mode ?? 0o666)
++        } catch (openError) {
++          await guardedCreateFailure(openError, path, display)
++        }
++        await directHandle.writeFile(content, {
++          ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},
++          ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},
++        })
++        if (mode !== undefined) await directHandle.chmod(mode)
++        await directHandle.close()
++        directHandle = undefined
++        return
++      } catch (error) {
++        if (directHandle !== undefined) {
++          try { await directHandle.close() } catch { /* surface primary write failure */ }
++          try { await fs.rm(path, { force: true }) } catch { /* best-effort cleanup */ }
++        }
++        throw writeFailure(display, error)
++      }
++    }
+     const stagingDir = P.join(directory, hooks.tempDirName?.(path) ?? `.${P.basename(path)}.${Date.now().toString(36)}${Math.random().toString(36).slice(2)}.tmpdir`)
+     const tempPath = P.join(stagingDir, hooks.tempName?.(path) ?? `${P.basename(path)}.tmp`)
+     const removeStagingDir = hooks.removeStagingDir ?? (dir => fs.rm(dir, { recursive: true, force: true }))
++    const copyFileExclusive = hooks.copyFileExclusive
++      ?? ((source: string, target: string) => fs.copyFile(source, target, fs.constants?.COPYFILE_EXCL ?? 1))
+     let handle: nodeFs.FileHandle | undefined
+     let stagingCreated = false
+     try {
+       await fs.mkdir(stagingDir, { mode: 0o700 })
+       stagingCreated = true
+-      await fs.chmod(stagingDir, 0o700)
++      if (platform !== 'android') await fs.chmod(stagingDir, 0o700)
+       handle = await fs.open(tempPath, 'wx', 0o600)
+-      await handle.chmod(0o600)
++      if (platform !== 'android') await handle.chmod(0o600)
+       if (platform === 'win32' && existingDestination) await hooks.copyFileDacl?.(path, tempPath)
+       // Text is written as UTF-8; bytes are stored verbatim.
+       await handle.writeFile(content, {
+         ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},
+         ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},
+       })
+-      await handle.sync()
++      // On Android F2FS/FBE flash, fsync per file edit stalls 5-50ms on storage barriers;
++      // atomic rename already protects against process crashes on battery-backed devices.
++      if (platform !== 'android') await handle.sync()
+       await hooks.inspectTemp?.({ stagingDir, tempPath })
+       if (mode !== undefined) await handle.chmod(mode)
+       await handle.close()
+       handle = undefined
+       check()
+       if (options.createIfAbsent === true) {
++        let linked = false
+         try {
+           await (hooks.linkFile ?? fs.link)(tempPath, path)
++          linked = true
+         } catch (error) {
+-          await guardedCreateFailure(error, path, display)
++          if (!permission(error)) await guardedCreateFailure(error, path, display)
++        }
++        if (!linked) {
++          try {
++            await copyFileExclusive(tempPath, path)
++          } catch (error) {
++            await guardedCreateFailure(error, path, display)
++          }
+         }
+       } else if (platform === 'win32' && existingDestination && hooks.replaceFile !== undefined) {
+         try {
 diff --git a/packages/util/ripgrep/src/index.ts b/packages/util/ripgrep/src/index.ts
-index e9ca71e..0e15c66 100644
+index e9ca71e6..0e15c66f 100644
 --- a/packages/util/ripgrep/src/index.ts
 +++ b/packages/util/ripgrep/src/index.ts
 @@ -1,15 +1,47 @@
@@ -1180,10 +1664,10 @@ index e9ca71e..0e15c66 100644
    })
    return rgPathPromise
  }
-DSH_EOF_5
-cat > "$TMP/patches/04-session-jsonl.patch" <<'DSH_EOF_6'
+DSH_EOF_9
+cat > "$TMP/patches/04-session-jsonl.patch" <<'DSH_EOF_10'
 diff --git a/packages/session/session-persistence-jsonl/src/generation.ts b/packages/session/session-persistence-jsonl/src/generation.ts
-index ff01e9a038..95a358bb8e 100644
+index 9641e241..15c75e85 100644
 --- a/packages/session/session-persistence-jsonl/src/generation.ts
 +++ b/packages/session/session-persistence-jsonl/src/generation.ts
 @@ -11,6 +11,7 @@ import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-forma
@@ -1210,17 +1694,45 @@ index ff01e9a038..95a358bb8e 100644
    rm: path => fsRm(path, { force: true }),
  }
  
-@@ -831,7 +834,7 @@ async function publishCurrentExclusive(
+@@ -654,7 +657,14 @@ function assertGenerationPaths(
+ async function syncDirectory(path: string, internals: JsonlGenerationInternals): Promise<void> {
+   /* v8 ignore next -- Windows namespace operations request write-through directly. */
+   if (internals.platform === 'win32') return
+-  const handle = await internals.fs.open(path, 'r')
++  if (internals.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++  let handle
++  try {
++    handle = await internals.fs.open(path, 'r')
++  } catch (error: unknown) {
++    if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++    throw error
++  }
+   try {
+     await handle.sync()
+   } finally {
+@@ -830,7 +840,19 @@ async function publishCurrentExclusive(
      }
    }
    try {
 -    await internals.fs.link(staged, currentPath)
-+    await internals.fs.rename(staged, currentPath)
++    if (internals.platform === 'android') {
++      await internals.fs.rename(staged, currentPath)
++    } else {
++      try {
++        await internals.fs.link(staged, currentPath)
++      } catch (linkError) {
++        if (linkError instanceof Error && 'code' in linkError && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++          await internals.fs.rename(staged, currentPath)
++        } else {
++          throw linkError
++        }
++      }
++    }
    } catch (error) {
      /* v8 ignore else -- a non-collision filesystem error propagates unchanged. */
      if (isEEXIST(error)) return false
 diff --git a/packages/session/session-persistence-jsonl/src/index.ts b/packages/session/session-persistence-jsonl/src/index.ts
-index f8351fa9ee..c3c68c942f 100644
+index d96acb81..eae027ef 100644
 --- a/packages/session/session-persistence-jsonl/src/index.ts
 +++ b/packages/session/session-persistence-jsonl/src/index.ts
 @@ -14,7 +14,7 @@ import {
@@ -1228,11 +1740,11 @@ index f8351fa9ee..c3c68c942f 100644
  } from '@deepseek-ai/dsh-session-format-catalog'
  import { readdirSync, type Dirent } from 'node:fs'
 -import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-+import { mkdir, open, readdir, realpath, rename, rm, stat, truncate } from 'node:fs/promises'
++import { open, mkdir, readdir, realpath, link, rename, rm, stat, truncate } from 'node:fs/promises'
  import { dirname, join, resolve } from 'node:path'
  import { performance } from 'node:perf_hooks'
  import { scheduler } from 'node:timers/promises'
-@@ -1296,30 +1296,31 @@ class JsonlSessionPersistence extends SessionPersistence {
+@@ -1432,30 +1432,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
      await this.syncDirPosix(project)
      await this.rejectExistingLog(finalPath, id)
      const tmp = await this.writeSyncedTempFile(finalPath, content)
@@ -1240,16 +1752,25 @@ index f8351fa9ee..c3c68c942f 100644
 -    // final path already exists, so two processes materializing the same id
 -    // concurrently cannot clobber each other. rename() would silently overwrite.
 -    let linked = false
-+    // Publish via rename(): this host's SELinux domain denies link(2) with EACCES,
-+    // so the upstream link()+unlink() publish cannot run here. rename() does not
-+    // fail with EEXIST, so two processes materializing the same id concurrently
-+    // would not be rejected by the publish itself; rejectExistingLog() above is
-+    // the collision check that remains.
++    // Publish via link()+unlink() on POSIX, falling back to rename() on Android
++    // where SELinux denies link(2) with EACCES.
 +    let published = false
      try {
 -      await link(tmp, finalPath)
 -      linked = true
-+      await rename(tmp, finalPath)
++      if (process.platform === 'android') {
++        await rename(tmp, finalPath)
++      } else {
++        try {
++          await link(tmp, finalPath)
++        } catch (error: unknown) {
++          if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) {
++            await rename(tmp, finalPath)
++          } else {
++            throw error
++          }
++        }
++      }
 +      published = true
      } finally {
        // Remove an unpublished temp on failure. After publication, defer cleanup
@@ -1271,16 +1792,216 @@ index f8351fa9ee..c3c68c942f 100644
      // append. Swallow only the rm failure; nothing else of consequence runs here.
      try {
        await rm(tmp, { force: true })
-     } catch {
+     } catch (_redundantTempRemoveFailed) {
 -      /* v8 ignore next -- redundant temp link; publish already durable, rm failure is an unreachable IO edge */
 +      /* v8 ignore next -- leftover temp; publish already durable, rm failure is an unreachable IO edge */
      }
    }
    /* v8 ignore stop */
-DSH_EOF_6
-cat > "$TMP/patches/05-native-android.patch" <<'DSH_EOF_7'
+@@ -1499,7 +1509,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+     const handle = await open(tmp, 'wx', 0o600)
+     try {
+       await handle.writeFile(content)
+-      await handle.sync()
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        await handle.sync()
++      }
+     } finally {
+       await handle.close()
+     }
+@@ -1532,7 +1544,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
+   /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
+   /* v8 ignore start -- Windows uses write-through namespace operations; POSIX coverage exercises directory fsync. */
+   private async syncDirPosix(dir: string): Promise<void> {
+-    const handle = await open(dir, 'r')
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++    let handle
++    try {
++      handle = await open(dir, 'r')
++    } catch (error: unknown) {
++      if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++      throw error
++    }
+     try {
+       await handle.sync()
+     } finally {
+@@ -1561,7 +1580,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+       const { size: before } = await handle.stat()
+       try {
+         await handle.writeFile(content)
+-        await handle.sync()
++        if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++          await handle.sync()
++        }
+       } catch (error) {
+         try {
+           await closeAppendHandle()
+diff --git a/packages/session/session-persistence-sqlite/src/cold.ts b/packages/session/session-persistence-sqlite/src/cold.ts
+index c46431f1..fd13c359 100644
+--- a/packages/session/session-persistence-sqlite/src/cold.ts
++++ b/packages/session/session-persistence-sqlite/src/cold.ts
+@@ -1,6 +1,6 @@
+ /** Durable whole-Session JSONL archives owned by the SQLite store. @module */
+ import { createHash, randomUUID } from 'node:crypto'
+-import { link, open, rm } from 'node:fs/promises'
++import { link, open, rename, rm } from 'node:fs/promises'
+ import { join } from 'node:path'
+ import { setImmediate } from 'node:timers/promises'
+ import { promisify } from 'node:util'
+@@ -67,26 +67,43 @@ export async function archiveSession(directory: string, header: SessionHeader, i
+   const text = Buffer.concat(chunks, bytes)
+   chunks.length = 0
+   const compressed = await compress(text, { params: {
+-    [constants.ZSTD_c_compressionLevel]: 12, [constants.ZSTD_c_checksumFlag]: 1,
++    [constants.ZSTD_c_compressionLevel]: process.platform === 'android' ? 3 : 12, [constants.ZSTD_c_checksumFlag]: 1,
+   } })
+   signal.throwIfAborted()
+   const archive = randomUUID(), destination = join(directory, `${archive}.jsonl.zst`)
+   const staging = join(directory, `${archive}.tmp`)
+   const file = await open(staging, 'wx', 0o600)
+   try {
+-    try { await file.writeFile(compressed); await file.sync() } finally { await file.close() }
++    try {
++      await file.writeFile(compressed)
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') await file.sync()
++    } finally { await file.close() }
+     /* v8 ignore start -- Windows uses write-through MoveFileExW instead of link and directory fsync. */
+     if (process.platform === 'win32') await publishNewFileWin32(staging, destination)
+     /* v8 ignore stop */
+     /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication runs above. */
+     else {
+-      await link(staging, destination)
+-      try {
+-        const parent = await open(directory, 'r')
+-        try { await parent.sync() } finally { await parent.close() }
+-      } catch (error: unknown) {
+-        await rm(destination, { force: true })
+-        throw error
++      if (process.platform === 'android') {
++        await rename(staging, destination)
++      } else {
++        try {
++          await link(staging, destination)
++        } catch (linkError: unknown) {
++          if (linkError instanceof Error && 'code' in linkError && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++            await rename(staging, destination)
++          } else throw linkError
++        }
++      }
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        try {
++          const parent = await open(directory, 'r')
++          try { await parent.sync() } finally { await parent.close() }
++        } catch (error: unknown) {
++          if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) {
++            await rm(destination, { force: true })
++            throw error
++          }
++        }
+       }
+     }
+     /* v8 ignore stop */
+diff --git a/packages/session/session-persistence-sqlite/src/persistence.ts b/packages/session/session-persistence-sqlite/src/persistence.ts
+index f4d37eae..2cbc294e 100644
+--- a/packages/session/session-persistence-sqlite/src/persistence.ts
++++ b/packages/session/session-persistence-sqlite/src/persistence.ts
+@@ -1,6 +1,7 @@
+ /** SQLite Session persistence and durable takeover of legacy JSONL identities. @module */
+ import { createHash, randomUUID } from 'node:crypto'
+-import { link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
++import { constants } from 'node:fs'
++import { copyFile, link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
+ import { basename, join, resolve } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { Config } from './index.ts'
+@@ -168,11 +169,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
+     const temporary = join(this.directory, `.route-${randomUUID()}.tmp`)
+     const file = await open(temporary, 'wx', 0o600)
+     try {
+-      try { await file.writeFile(JSON.stringify({ id, database: this.sqlite.path }) + '\n'); await file.sync() }
++      try {
++        await file.writeFile(JSON.stringify({ id, database: this.sqlite.path }) + '\n')
++        if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') await file.sync()
++      }
+       finally { await file.close() }
+       try {
+         if (process.platform === 'win32') await publishNewFileWin32(temporary, path)
+-        else await link(temporary, path)
++        else if (process.platform === 'android') await copyFile(temporary, path, constants.COPYFILE_EXCL)
++        else {
++          try {
++            await link(temporary, path)
++          } catch (linkError: unknown) {
++            if (linkError !== null && typeof linkError === 'object' && 'code' in linkError
++              && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++              await copyFile(temporary, path, constants.COPYFILE_EXCL)
++            } else throw linkError
++          }
++        }
+       } catch (error: unknown) {
+         if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
+           this.readMarker(await readFile(path, 'utf8'), path, id)
+@@ -185,7 +199,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
+ 
+   private async syncDirectory(): Promise<void> {
+     if (process.platform === 'win32') return
+-    const directory = await open(this.directory, 'r')
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++    let directory
++    try {
++      directory = await open(this.directory, 'r')
++    } catch (error: unknown) {
++      if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++      throw error
++    }
+     try { await directory.sync() } finally { await directory.close() }
+   }
+ 
+diff --git a/packages/session/session-persistence-sqlite/src/sqlite.ts b/packages/session/session-persistence-sqlite/src/sqlite.ts
+index 9dfbd9fe..51ac7734 100644
+--- a/packages/session/session-persistence-sqlite/src/sqlite.ts
++++ b/packages/session/session-persistence-sqlite/src/sqlite.ts
+@@ -411,7 +411,12 @@ export class SqliteStore {
+       // Readers can acquire a snapshot as soon as schema creation commits.
+       // A 16 KiB page cuts the padding that large `data` values leave at the end of a page: 1.3% of a 370 MB store,
+       // against 6% more per-page slack in a small one. WAL requires the change before the first write.
+-      opened.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864;')
++      // On Android flash (F2FS/FBE), WAL + synchronous=NORMAL is crash-consistent and 5-20x faster than FULL;
++      // larger page cache, memory temp_store, and 64 MiB mmap further accelerate mobile reads and queries.
++      const androidFastSync = process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1'
++      opened.exec(androidFastSync
++        ? 'PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 67108864;'
++        : 'PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864;')
+       const deadline = performance.now() + BUSY_TIMEOUT_MS
+       for (;;) {
+         try { opened.exec('PRAGMA journal_mode = WAL'); break }
+@@ -459,6 +464,7 @@ export class SqliteStore {
+     /* v8 ignore stop */
+     /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication returns above. */
+     const firstCreated = await mkdir(target, { recursive: true, mode: 0o700 })
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
+     if (firstCreated !== undefined) {
+       for (let current = resolve(target); ; current = dirname(current)) {
+         this.directorySyncs.add(dirname(current))
+@@ -466,7 +472,13 @@ export class SqliteStore {
+       }
+     }
+     for (const directory of this.directorySyncs) {
+-      const parent = await open(directory, 'r')
++      let parent
++      try {
++        parent = await open(directory, 'r')
++      } catch (error: unknown) {
++        if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) continue
++        throw error
++      }
+       try { await parent.sync() } finally { await parent.close() }
+       this.directorySyncs.delete(directory)
+     }
+DSH_EOF_10
+cat > "$TMP/patches/05-native-android.patch" <<'DSH_EOF_11'
 diff --git a/native/system/packages/entry/src/flock.ts b/native/system/packages/entry/src/flock.ts
-index fcbf8a9e3c..d2c69d10e4 100644
+index fcbf8a9e..9edfcba9 100644
 --- a/native/system/packages/entry/src/flock.ts
 +++ b/native/system/packages/entry/src/flock.ts
 @@ -12,7 +12,7 @@ let binding: FlockBinding | undefined
@@ -1292,12 +2013,16 @@ index fcbf8a9e3c..d2c69d10e4 100644
      throw Object.assign(new Error(`flock is not supported on ${platform}-${arch}`), {
        code: 'ERR_FLOCK_UNSUPPORTED_PLATFORM',
        syscall: 'flock',
-@@ -20,13 +20,13 @@ function loadBinding(): FlockBinding {
+@@ -20,13 +20,17 @@ function loadBinding(): FlockBinding {
    }
  
    let filename = 'system.node'
 -  if (platform === 'linux') {
-+  if (platform === 'linux' || platform === 'android') {
++  if (platform === 'android') {
++    // Android runs Bionic and always uses the non-glibc addon; skipping
++    // process.report.getReport() avoids sysfs cpufreq enumeration at startup.
++    filename = join('musl', filename)
++  } else if (platform === 'linux') {
      // Node's report types omit the libc field supplied by Linux reports.
      const report = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
      filename = join(report.header.glibcVersionRuntime ? 'glibc' : 'musl', filename)
@@ -1309,20 +2034,20 @@ index fcbf8a9e3c..d2c69d10e4 100644
    return binding
  }
 diff --git a/native/system/packages/entry/src/index.ts b/native/system/packages/entry/src/index.ts
-index 5a6c5f955f..99562f3b48 100644
+index a2b844a1..8e1c119c 100644
 --- a/native/system/packages/entry/src/index.ts
 +++ b/native/system/packages/entry/src/index.ts
-@@ -69,7 +69,7 @@ export interface LauncherGrants {
+@@ -71,7 +71,7 @@ export interface LauncherGrants {
  export function launcherPath(
    resolvePackageJson: (specifier: string) => string = createRequire(import.meta.url).resolve,
  ): string {
 -  const platformPackage = `@deepseek-ai/node-addon-system-${process.platform}-${process.arch}`
 +  const platformPackage = `@deepseek-ai/node-addon-system-${process.platform === 'android' ? 'linux' : process.platform}-${process.arch}`
+   let executable: string
    try {
-     return join(dirname(resolvePackageJson(`${platformPackage}/package.json`)), 'bin', LAUNCHER_BIN)
-   } catch {
+     executable = join(dirname(resolvePackageJson(`${platformPackage}/package.json`)), 'bin', LAUNCHER_BIN)
 diff --git a/native/system/packages/linux-arm64/prebuilds.json b/native/system/packages/linux-arm64/prebuilds.json
-index aef7abf975..f4b44187bc 100644
+index aef7abf9..263a35de 100644
 --- a/native/system/packages/linux-arm64/prebuilds.json
 +++ b/native/system/packages/linux-arm64/prebuilds.json
 @@ -1,11 +1,6 @@
@@ -1337,18 +2062,11 @@ index aef7abf975..f4b44187bc 100644
      {
        "tool": "flock",
        "kind": "node-api",
-@@ -21,4 +16,4 @@
-       "path": "bin/musl/system.node"
-     }
-   ]
--}
-+}
-\ No newline at end of file
 diff --git a/native/system/scripts/build.ts b/native/system/scripts/build.ts
-index ca995d9c03..5b6b13cdc5 100644
+index ca995d9c..726e64ab 100644
 --- a/native/system/scripts/build.ts
 +++ b/native/system/scripts/build.ts
-@@ -24,12 +24,12 @@ interface Binary {
+@@ -24,14 +24,16 @@ interface Binary {
    libc?: string
  }
  
@@ -1359,15 +2077,21 @@ index ca995d9c03..5b6b13cdc5 100644
  }
 -const host = `${process.platform}-${process.arch}`
 -const libc = process.platform === 'linux'
+-  ? ((process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime ? 'glibc' : 'musl')
+-  : undefined
 +const host = `${process.platform === 'android' ? 'linux' : process.platform}-${process.arch}`
-+const libc = (process.platform === 'linux' || process.platform === 'android')
-   ? ((process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime ? 'glibc' : 'musl')
-   : undefined
++const libc = process.platform === 'android'
++  ? 'musl'
++  : process.platform === 'linux'
++    ? ((process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime ? 'glibc' : 'musl')
++    : undefined
  const headers = resolve(dirname(process.execPath), '../include/node')
-DSH_EOF_7
-cat > "$TMP/patches/06-perf-misc.patch" <<'DSH_EOF_8'
+ let built = 0
+ 
+DSH_EOF_11
+cat > "$TMP/patches/06-perf-misc.patch" <<'DSH_EOF_12'
 diff --git a/packages/attachment/attachment-local/src/store.ts b/packages/attachment/attachment-local/src/store.ts
-index 88ab2c9d27..3b3cd0097b 100644
+index 5e935f6b..ec3d5417 100644
 --- a/packages/attachment/attachment-local/src/store.ts
 +++ b/packages/attachment/attachment-local/src/store.ts
 @@ -2,7 +2,7 @@
@@ -1377,11 +2101,13 @@ index 88ab2c9d27..3b3cd0097b 100644
 -import { chmod, link, mkdir, open, readFile, unlink } from 'node:fs/promises'
 +import { chmod, copyFile, link, mkdir, open, readFile, unlink } from 'node:fs/promises'
  import { dirname, join, parse, resolve } from 'node:path'
- import {
-   AttachmentError,
-@@ -133,7 +133,20 @@ async function syncDirectory(path: string): Promise<void> {
+ import { AttachmentError } from '@deepseek-ai/dsh-attachment'
+ import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+@@ -131,8 +131,22 @@ export async function prepareImageFile(
+ async function syncDirectory(path: string): Promise<void> {
    /* v8 ignore next -- Windows cannot open directory handles; NTFS metadata journaling owns entry durability there. */
    if (process.platform === 'win32') return
++  if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
    /* v8 ignore start -- Windows cannot exercise directory fsync; POSIX behavior tests enforce this peer. */
 -  const handle = await open(path, constants.O_RDONLY)
 +  let handle
@@ -1401,7 +2127,7 @@ index 88ab2c9d27..3b3cd0097b 100644
    try {
      await handle.sync()
    } finally {
-@@ -142,6 +155,29 @@ async function syncDirectory(path: string): Promise<void> {
+@@ -141,6 +155,31 @@ async function syncDirectory(path: string): Promise<void> {
    /* v8 ignore stop */
  }
  
@@ -1419,11 +2145,13 @@ index 88ab2c9d27..3b3cd0097b 100644
 + * @throws the original link error when copying is refused for an unrelated reason.
 + */
 +async function linkOrCopyExclusive(source: string, target: string): Promise<void> {
-+  try {
-+    await link(source, target)
-+    return
-+  } catch (error) {
-+    if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) throw error
++  if (process.platform !== 'android') {
++    try {
++      await link(source, target)
++      return
++    } catch (error) {
++      if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) throw error
++    }
 +  }
 +  await copyFile(source, target, constants.COPYFILE_EXCL)
 +}
@@ -1431,7 +2159,7 @@ index 88ab2c9d27..3b3cd0097b 100644
  /**
   * Create one private directory tree and persist every ancestor entry up to a
   * caller-vouched durable boundary. The walk deliberately ignores what mkdir
-@@ -280,7 +316,7 @@ export async function publishImmutableAlias(
+@@ -279,7 +318,7 @@ export async function publishImmutableAlias(
      const boundary = await ensureDurableHome(dirname(dirname(resolve(root))))
      await ensureDurableDirectory(parent, boundary)
      try {
@@ -1440,7 +2168,7 @@ index 88ab2c9d27..3b3cd0097b 100644
      } catch (error) {
        /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-@@ -356,7 +392,7 @@ async function publishStagedObject(
+@@ -355,7 +394,7 @@ async function publishStagedObject(
    try {
      await ensureDurableDirectory(parent, staged.boundary)
      try {
@@ -1450,7 +2178,7 @@ index 88ab2c9d27..3b3cd0097b 100644
        /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
 diff --git a/packages/attachment/attachment-local/tests/file-store.spec.ts b/packages/attachment/attachment-local/tests/file-store.spec.ts
-index dde6ec2d06..27c08650b1 100644
+index e1861469..0cdce7bf 100644
 --- a/packages/attachment/attachment-local/tests/file-store.spec.ts
 +++ b/packages/attachment/attachment-local/tests/file-store.spec.ts
 @@ -1,5 +1,5 @@
@@ -1460,7 +2188,7 @@ index dde6ec2d06..27c08650b1 100644
  import { tmpdir } from 'node:os'
  import { join } from 'node:path'
  import { mkdtemp, rm } from 'node:fs/promises'
-@@ -35,6 +35,30 @@ async function readStream(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array
+@@ -36,6 +36,30 @@ async function readStream(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array
    return new Uint8Array(Buffer.concat(chunks))
  }
  
@@ -1491,7 +2219,7 @@ index dde6ec2d06..27c08650b1 100644
  describe('fileLeafName', () => {
    it('keeps ordinary names and strips client paths of both separator styles', () => {
      expect(fileLeafName('notes.pdf')).toBe('notes.pdf')
-@@ -112,10 +136,21 @@ describe('saveFileVerbatim', () => {
+@@ -113,10 +137,21 @@ describe('saveFileVerbatim', () => {
      expect(again).toEqual(first)
      const renamed = await saveFileVerbatim(root, { data, name: 'b.txt' })
      expect(renamed.attachmentId).toBe(first.attachmentId)
@@ -1516,10 +2244,10 @@ index dde6ec2d06..27c08650b1 100644
  
    it('refuses a stored object whose bytes no longer match the digest', async () => {
 diff --git a/packages/core/agent-loop/src/assistant-stream.ts b/packages/core/agent-loop/src/assistant-stream.ts
-index 8cbcc9e3c2..08cc5af91e 100644
+index 18f5164d..a61cb42b 100644
 --- a/packages/core/agent-loop/src/assistant-stream.ts
 +++ b/packages/core/agent-loop/src/assistant-stream.ts
-@@ -14,6 +14,28 @@ import {
+@@ -15,6 +15,28 @@ import {
  import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
  import type { SessionEventMap, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
  
@@ -1548,7 +2276,7 @@ index 8cbcc9e3c2..08cc5af91e 100644
  /** Folds one model attempt into one compact stream plus ordered transient frames. */
  export class AssistantStreamAttempt {
    private readonly accumulator = new AssistantStreamAccumulator()
-@@ -115,12 +137,12 @@ export class AssistantStreamAttempt {
+@@ -116,12 +138,12 @@ export class AssistantStreamAttempt {
  
    /** Canonical completed-message blocks from the same chunks. */
    blocks(): ContentBlock[] {
@@ -1563,8 +2291,39 @@ index 8cbcc9e3c2..08cc5af91e 100644
    }
  
    /** Latest adapter-reported usage in the stream. */
+diff --git a/packages/storage/storage-json/src/atomic.ts b/packages/storage/storage-json/src/atomic.ts
+index 9ef8bc41..5bda0f7f 100644
+--- a/packages/storage/storage-json/src/atomic.ts
++++ b/packages/storage/storage-json/src/atomic.ts
+@@ -27,7 +27,9 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+     const handle = await open(tmp, 'wx', 0o600)
+     try {
+       await handle.writeFile(data, 'utf8')
+-      await handle.sync()
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        await handle.sync()
++      }
+     } finally {
+       await handle.close()
+     }
+@@ -47,7 +49,14 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+ /* v8 ignore start -- Windows rejects O_RDONLY directory opens; POSIX coverage exercises this. */
+ export async function fsyncDirectory(path: string): Promise<void> {
+   if (process.platform === 'win32') return
+-  const handle = await open(path, 'r')
++  if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++  let handle
++  try {
++    handle = await open(path, 'r')
++  } catch (error: unknown) {
++    if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++    throw error
++  }
+   try {
+     await handle.sync()
+   } finally {
 diff --git a/scripts/install-lefthook.mjs b/scripts/install-lefthook.mjs
-index 653fa2c8dd..fd39973759 100644
+index 653fa2c8..fd399737 100644
 --- a/scripts/install-lefthook.mjs
 +++ b/scripts/install-lefthook.mjs
 @@ -623,6 +623,11 @@ function refuseScopedHooksPath(entry) {
@@ -1579,13 +2338,13 @@ index 653fa2c8dd..fd39973759 100644
    const probe = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' })
    if (probe.status !== 0) return
    const root = stripGitLineTerminator(probe.stdout)
-DSH_EOF_8
-cat > "$TMP/patches/07-sharp-wasm32.patch" <<'DSH_EOF_9'
+DSH_EOF_12
+cat > "$TMP/patches/07-sharp-wasm32.patch" <<'DSH_EOF_13'
 diff --git a/package.json b/package.json
-index 9dccd6008b..0123ce58ad 100644
+index 46c07fd9..a503c49a 100644
 --- a/package.json
 +++ b/package.json
-@@ -222,6 +222,9 @@
+@@ -246,6 +246,9 @@
      "verify-provider-data": "tsx packages/llm/llm-pi-ai/scripts/gen-provider-data.ts --check",
      "verify-product-use": "tsx scripts/verify-product-use.ts"
    },
@@ -1595,13 +2354,13 @@ index 9dccd6008b..0123ce58ad 100644
    "devDependencies": {
      "@deepseek-ai/dsh-hooks-claude-code": "workspace:*",
      "@deepseek-ai/dsh-hooks-codex": "workspace:*",
-DSH_EOF_9
-cat > "$TMP/patches/08-lockfile.patch" <<'DSH_EOF_10'
+DSH_EOF_13
+cat > "$TMP/patches/08-lockfile.patch" <<'DSH_EOF_14'
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 3bb5b2fd3e..f931aded9e 100644
+index 09dd7908..bc6c11ad 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -26,6 +26,10 @@ patchedDependencies:
+@@ -29,6 +29,10 @@ patchedDependencies:
  importers:
  
    .:
@@ -1612,7 +2371,7 @@ index 3bb5b2fd3e..f931aded9e 100644
      devDependencies:
        '@deepseek-ai/dsh-action-cards':
          specifier: workspace:*
-@@ -26924,7 +26928,6 @@ snapshots:
+@@ -34761,7 +34765,6 @@ snapshots:
    '@emnapi/runtime@1.11.3':
      dependencies:
        tslib: 2.8.1
@@ -1620,7 +2379,7 @@ index 3bb5b2fd3e..f931aded9e 100644
  
    '@emnapi/wasi-threads@1.2.1':
      dependencies:
-@@ -27456,7 +27459,6 @@ snapshots:
+@@ -35312,7 +35315,6 @@ snapshots:
    '@img/sharp-wasm32@0.35.5':
      dependencies:
        '@emnapi/runtime': 1.11.3
@@ -1628,10 +2387,10 @@ index 3bb5b2fd3e..f931aded9e 100644
  
    '@img/sharp-webcontainers-wasm32@0.35.5':
      dependencies:
-DSH_EOF_10
-cat > "$TMP/patches/09-web-worker-context.patch" <<'DSH_EOF_11'
+DSH_EOF_14
+cat > "$TMP/patches/09-web-worker-context.patch" <<'DSH_EOF_15'
 diff --git a/apps/web/product-isolation.ts b/apps/web/product-isolation.ts
-index c716329078..5191b7480e 100644
+index c7163290..5191b748 100644
 --- a/apps/web/product-isolation.ts
 +++ b/apps/web/product-isolation.ts
 @@ -58,7 +58,7 @@ export function productWebBundleIsolation(repository: string, webRoot: string):
@@ -1643,52 +2402,58 @@ index c716329078..5191b7480e 100644
              },
            }],
          },
-DSH_EOF_11
-cat > "$TMP/patches/10-config-editor-composition.patch" <<'DSH_EOF_12'
+DSH_EOF_15
+cat > "$TMP/patches/10-config-editor-composition.patch" <<'DSH_EOF_16'
 diff --git a/packages/boot/config-editor/src/index.ts b/packages/boot/config-editor/src/index.ts
-index 8fe686e478..c6691719fd 100644
+index 2d0ed6b7..8ec440e8 100644
 --- a/packages/boot/config-editor/src/index.ts
 +++ b/packages/boot/config-editor/src/index.ts
-@@ -52,17 +52,31 @@ export class ConfigEditor extends Service {
-     const entries = this.entries()
-     // An own config key can replace inherited config even when its value is undefined.
-     const overridden = new Set(loaded.patches.filter(patch => patch.insert === undefined && Object.hasOwn(patch, 'config')).map(patch => patch.id))
-+    const layerPatches = loaded.layers.map(layer => layer.patches)
-+    // Patches address one id each, so a row's inherited config never depends on
-+    // another row's own config: one composition answers every row instead of
-+    // one deep clone per overridden entry.
-     const composed = new Map<string, EntryOptions>()
--    if (entries.some(entry => !overridden.has(entry.options.id))) {
--      for (const row of flatten(composeEntries([...loaded.layers.map(layer => layer.patches), loaded.patches]))) {
--        if (!composed.has(row.id)) composed.set(row.id, row)
-+    for (const row of flatten(composeEntries([...layerPatches, loaded.patches]))) {
-+      if (row.id !== undefined && !composed.has(row.id)) composed.set(row.id, row)
+@@ -93,12 +93,40 @@ export class ConfigEditor extends Service {
+         if (!composed.has(row.id)) composed.set(row.id, row)
+       }
+     }
++    // Group overridden entries by their target layer (profile vs home): patches address
++    // one id each, so stripping own configs for a layer's overridden entries lets a single
++    // composeEntries call answer every overridden row in that layer instead of N deep clones.
++    const inheritedByTarget = new Map<PatchOptions[], Map<string, EntryOptions>>()
++    const overriddenByTarget = new Map<PatchOptions[], { target: Target; entries: Entry[] }>()
++    for (const row of targets) {
++      if (row.override === undefined) continue
++      let bucket = overriddenByTarget.get(row.target.layer)
++      if (bucket === undefined) {
++        bucket = { target: row.target, entries: [] }
++        overriddenByTarget.set(row.target.layer, bucket)
++      }
++      bucket.entries.push(row.entry)
 +    }
-+    const inheritedRows = new Map<string, EntryOptions>()
-+    if (overridden.size > 0) {
-+      const withoutOwnConfigs = loaded.patches.map((patch) => {
-+        if (patch.insert !== undefined || !Object.hasOwn(patch, 'config')) return patch
++    for (const [layer, bucket] of overriddenByTarget) {
++      const withoutOwnConfigs = layer.map((patch) => {
++        if (!bucket.entries.some(entry => overridesConfig(patch, entry))) return patch
 +        const rest = { ...patch }
 +        Reflect.deleteProperty(rest, 'config')
 +        return rest
 +      })
-+      for (const row of flatten(composeEntries([...layerPatches, withoutOwnConfigs]))) {
-+        if (row.id !== undefined && !inheritedRows.has(row.id)) inheritedRows.set(row.id, row)
++      const rows = new Map<string, EntryOptions>()
++      for (const row of flatten(composeEntries([...bucket.target.below, withoutOwnConfigs]))) {
++        if (row.id !== undefined && !rows.has(row.id)) rows.set(row.id, row)
++      }
++      inheritedByTarget.set(layer, rows)
++    }
+     return targets.map(({ entry, target, override }) => {
++      const inheritedConfig = override !== undefined
++        ? inheritedByTarget.get(target.layer)?.get(entry.options.id)?.config ?? {}
++        : composed.get(entry.options.id)?.config ?? {}
+       return {
+         entry,
+-        inherited: override !== undefined
+-          ? inherited(entry, target)
+-          : structuredClone((composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>),
++        inherited: structuredClone(inheritedConfig as Record<string, unknown>),
+         override: structuredClone((override?.config ?? {}) as Record<string, unknown>),
+         inserted: inserted.has(entry.options.id),
        }
-     }
-     return entries.map(entry => ({
-       entry,
--      inherited: overridden.has(entry.options.id)
--        ? this.inherited(entry, loaded)
--        : structuredClone((composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>),
-+      inherited: structuredClone((overridden.has(entry.options.id)
-+        ? inheritedRows.get(entry.options.id)?.config ?? {}
-+        : composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>),
-       override: structuredClone((loaded.patches.findLast(
-         row => row.id === entry.options.id && row.config !== undefined,
-       )?.config ?? {}) as Record<string, unknown>),
 diff --git a/packages/settings/settings/tests/configuration-inheritance.spec.ts b/packages/settings/settings/tests/configuration-inheritance.spec.ts
-index b55c1aad6d..7aa310c2b0 100644
+index b55c1aad..b09ceb1f 100644
 --- a/packages/settings/settings/tests/configuration-inheritance.spec.ts
 +++ b/packages/settings/settings/tests/configuration-inheritance.spec.ts
 @@ -38,7 +38,7 @@ it('shares composition for entries without config overrides while retaining grou
@@ -1705,2069 +2470,349 @@ index b55c1aad6d..7aa310c2b0 100644
      expect(rows).toHaveLength(190)
      expect(rows.find(row => row.entry.options.id === 'generated-0')!.inherited).toEqual({ ordinary: 'value-0' })
 -    expect(compose).toHaveBeenCalledTimes(overrideCount + Number(overrideCount < rows.length))
-+    expect(compose).toHaveBeenCalledTimes(overrideCount > 0 ? 2 : 1)
++    expect(compose).toHaveBeenCalledTimes(Number(overrideCount > 0) + Number(overrideCount < rows.length))
    } finally {
      compose.mockRestore()
    }
-DSH_EOF_12
-cat > "$TMP/patches/11-message-quotes.patch" <<'DSH_EOF_13'
-diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
-index 254db4f189..7b690bffde 100644
---- a/packages/bundle/web-app/cordis.patch.yml
-+++ b/packages/bundle/web-app/cordis.patch.yml
-@@ -329,6 +329,9 @@
-     - id: ui-approval
-       name: '@deepseek-ai/dsh-client-ui-approval'
+DSH_EOF_16
+cat > "$TMP/patches/12-mobile-startup-io-perf.patch" <<'DSH_EOF_17'
+diff --git a/apps/cli/src/profile-boot.ts b/apps/cli/src/profile-boot.ts
+index d46028c4..f71dd3b0 100644
+--- a/apps/cli/src/profile-boot.ts
++++ b/apps/cli/src/profile-boot.ts
+@@ -10,7 +10,7 @@
+  * @module @deepseek-ai/dsh/profile-boot
+  */
  
-+    - id: message-quotes
-+      name: '@deepseek-ai/dsh-message-quotes'
+-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+ import { dirname, join, resolve } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { FiberState, type Context } from '@deepseek-ai/cordis'
+@@ -190,11 +190,21 @@ export function initializeProfileFromDefault(
+  * @returns the loaded profile.
+  * @throws when explicit initialization names an unknown template or a shipped target.
+  */
++function ensureProfileRootConfig(dir: string): void {
++  const rootPath = join(dir, PROFILE_ROOT_FILENAME)
++  try {
++    if (readFileSync(rootPath, 'utf8') === PROFILE_ROOT_CONFIG) return
++  } catch {
++    // Missing or unreadable root config will be created below.
++  }
++  writeFileSync(rootPath, PROFILE_ROOT_CONFIG)
++}
 +
-     - id: ui-chat
-       name: '@deepseek-ai/dsh-client-ui-chat'
- 
-diff --git a/packages/bundle/web-app/package.json b/packages/bundle/web-app/package.json
-index 1a7ff84d0d..68beb30a6a 100644
---- a/packages/bundle/web-app/package.json
-+++ b/packages/bundle/web-app/package.json
-@@ -142,6 +142,7 @@
-     "@deepseek-ai/dsh-host-webserver": "workspace:*",
-     "@deepseek-ai/dsh-launch-environment": "workspace:*",
-     "@deepseek-ai/dsh-message-feedback": "workspace:*",
-+    "@deepseek-ai/dsh-message-quotes": "workspace:*",
-     "@deepseek-ai/dsh-office-to-pdf": "workspace:*",
-     "@deepseek-ai/dsh-persona": "workspace:*",
-     "@deepseek-ai/dsh-plan-mode": "workspace:*",
-diff --git a/packages/client/ui-chat/src/client/apply.ts b/packages/client/ui-chat/src/client/apply.ts
-index 8aa63aa1f7..c368b6bf32 100644
---- a/packages/client/ui-chat/src/client/apply.ts
-+++ b/packages/client/ui-chat/src/client/apply.ts
-@@ -202,7 +202,7 @@ export function apply(ctx: Context): void {
-     const chat = chatSource(binding)
-     const conversation = ctx.uiConversation.binding(binding)
-     return {
--      hooks: { presentation },
-+      hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
-       keyedHooks: {
-         chatNode: key => chat.getSnapshot().nodes.source(key),
-         chatNodeBottom: key => chat.getSnapshot().nodes.bottomSource(key),
-@@ -233,6 +233,7 @@ export function apply(ctx: Context): void {
-       locale: NS,
-       children: {
-         'conversation.chat.flow': { kind: 'single', scope: 'session', inject: CHAT_FLOW_INJECT },
-+        'conversation.chat.text-interaction': { kind: 'keyed', scope: 'session' },
-       },
-       store: chatStore,
-       inject: (sessionId: SessionId): ChatViewInjected => {
-@@ -242,6 +243,7 @@ export function apply(ctx: Context): void {
-         const chat = chatSource(binding)
-         return {
-           ...nodeSources(binding),
-+          dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
-           fileMentions: (owner: TurnTailOwnerProps) => ctx.get('chatFileMentions')?.forClosing(owner, sessionId),
-           // Files open in the right Sidebar, not in a desktop application: the
-           // content stays in the product, beside the conversation that produced
-diff --git a/packages/client/ui-chat/src/client/chat/ChatView.module.css b/packages/client/ui-chat/src/client/chat/ChatView.module.css
-index 6696330f0a..19a3cef259 100644
---- a/packages/client/ui-chat/src/client/chat/ChatView.module.css
-+++ b/packages/client/ui-chat/src/client/chat/ChatView.module.css
-@@ -302,3 +302,12 @@
- .modalAction {
-   min-width: 72px;
+ export function prepareProfile(name: string, userLayer = true, fromDefaultProfile?: string): Profile {
+   if (fromDefaultProfile !== undefined) initializeProfileFromDefault(name, fromDefaultProfile)
+   const profile = loadProfile(NAME, name, INSTALL_ANCHOR, undefined, { userLayer })
+   reportSkippedBundles(NAME, profile)
+-  writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
++  ensureProfileRootConfig(profile.dir)
+   return profile
  }
-+
-+.column > .textInteraction {
-+  position: absolute;
-+  /* Remain below the sticky composer while scroll placement catches up. */
-+  z-index: 6;
-+  visibility: hidden;
-+  margin: 0;
-+  width: max-content;
-+}
-diff --git a/packages/client/ui-chat/src/client/chat/ChatView.tsx b/packages/client/ui-chat/src/client/chat/ChatView.tsx
-index 1e0741f31f..f347a991d9 100644
---- a/packages/client/ui-chat/src/client/chat/ChatView.tsx
-+++ b/packages/client/ui-chat/src/client/chat/ChatView.tsx
-@@ -16,6 +16,7 @@ import type { ChatSnapshot } from '../contract/snapshot.ts'
- import { TurnNavigator } from './TurnNavigator.tsx'
- import { mergeTurnRailItems } from './turn-rail-items.ts'
- import { useChatScroll } from './use-chat-scroll.ts'
-+import { useTextInteraction } from './text-interaction.ts'
- import { fileMediaUrl, resolveWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
- import css from './ChatView.module.css'
  
-@@ -60,8 +61,9 @@ const MOTION_TAIL_MS = 800
- export function ChatView({
-   useSession, useChat, useConversation, useSessions, renderSlot,
-   sessionId, openFile, openExternalLink, loadOlder, loadThrough, loadImage, inspectCall, chatScroll, forkAt, fileMentions,
--  usePresentation, useProjection, t,
-+  usePresentation, useProjection, useInteractionIds, dispatchInteraction, t,
- }: ChatViewSlotProps) {
-+  const interactionSurfaceRef = useRef<HTMLDivElement>(null)
-   const order = useChat(s => s.order)
-   const groupedEntries = useConversation(snapshot => snapshot.views.grouped('chat')?.entries)
-   const entries = useMemo<readonly RenderEntry[]>(() => groupedEntries
-@@ -192,6 +194,8 @@ export function ChatView({
-     loadedTurns: turnNavigationItems,
-     transcriptView,
-   })
-+  const interactionIds = useInteractionIds(ids => ids)
-+  const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
-   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
+@@ -227,7 +237,7 @@ async function composeProfile(
+   resolvedProfile?: ResolvedProfileRuntime,
+ ): Promise<ComposedProfile> {
+   const profile = resolvedProfile?.profile ?? prepareProfile(name, true, fromDefaultProfile)
+-  if (resolvedProfile !== undefined) writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
++  if (resolvedProfile !== undefined) ensureProfileRootConfig(profile.dir)
+   const resolutionOptions = { installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR, profile }
+   const resolution = await createRuntimeResolution(resolutionOptions)
+   reportBundlePluginWarnings(NAME, resolution)
+diff --git a/packages/boot/app-boot/src/profile-resolution/resolver.ts b/packages/boot/app-boot/src/profile-resolution/resolver.ts
+index 092da27f..b5b49d12 100644
+--- a/packages/boot/app-boot/src/profile-resolution/resolver.ts
++++ b/packages/boot/app-boot/src/profile-resolution/resolver.ts
+@@ -171,9 +171,17 @@ export function barePackageName(request: string): string | undefined {
+   return second < 0 ? request : request.slice(0, second)
+ }
  
-   return (
-@@ -228,6 +232,13 @@ export function ChatView({
-                 entries, pendingInputs, lastInputTurn, deferCollapse,
-                 cwd, openFile: requestOpenFile, inspectCall, forkAt, loadImage, fileMentions,
-               }, { hookContext: flowContext })}
-+            <div ref={interactionSurfaceRef} className={css.textInteraction} data-text-interaction-surface=""
-+              aria-hidden={textInteraction.active === null}>
-+              {textInteraction.active !== null && renderSlot('conversation.chat.text-interaction', {
-+                trigger: textInteraction.active.trigger, readText: textInteraction.readText,
-+                dismiss: textInteraction.dismiss, clearSelection: textInteraction.clearSelection,
-+              }, { entryKey: textInteraction.active.id })}
-+            </div>
-             </MarkdownDelegateProvider>
-             {/* No pending placeholders: questions (ui-user-questions) and approvals
-                 (ApprovalPanel) both take over the composer, so a flow card would
-diff --git a/packages/client/ui-chat/src/client/chat/UserContent.tsx b/packages/client/ui-chat/src/client/chat/UserContent.tsx
-index 64024a096c..475d1d622d 100644
---- a/packages/client/ui-chat/src/client/chat/UserContent.tsx
-+++ b/packages/client/ui-chat/src/client/chat/UserContent.tsx
-@@ -44,7 +44,7 @@ FactoryComponentPropsOf<'conversation.chat.user.content'>) {
-             ))}
-         </div>
-       )}
--      {showBubble && <div className={css.bubble}>
-+      {showBubble && <div className={css.bubble} data-text-interaction-source="">
-         {renderFactorySlot('conversation.user.text', { text, facts, interactive, ellipsis })}
-         {extraBlocks.map((block, index) => (
-           <JsonBlock key={index} label={t('message.extraBlock')} payload={block} truncatedLabel={truncated} />
-diff --git a/packages/client/ui-chat/src/client/chat/text-interaction.ts b/packages/client/ui-chat/src/client/chat/text-interaction.ts
-new file mode 100644
-index 0000000000..f497b66952
---- /dev/null
-+++ b/packages/client/ui-chat/src/client/chat/text-interaction.ts
-@@ -0,0 +1,298 @@
-+/** Area-local text gestures, action ownership, dismissal, and content-relative placement. */
-+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-+import type { RefObject } from 'react'
-+import { readTextSelection, selectedText } from './text-selection.ts'
-+import type { TextSelection } from './text-selection.ts'
-+
-+import type {
-+  TextInteractionGesture, TextInteractionSurface, TextInteractionTrigger,
-+} from '@deepseek-ai/dsh-client-ui-conversation/client'
-+
-+/** Current area-owned surface and its actions. */
-+export interface TextInteractionBinding extends Omit<TextInteractionSurface, 'trigger'> {
-+  readonly active: { readonly id: string; readonly trigger: TextInteractionTrigger } | null
++/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
++function fastRealpathSync(path: string): string {
++  const native: unknown = Reflect.get(realpathSync, 'native')
++  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
 +}
 +
-+interface Target {
-+  readonly source: HTMLElement
-+  readonly selection: TextSelection | null
-+  readonly text: string | null
-+  readonly point: { readonly x: number; readonly y: number } | null
-+}
-+
-+interface Bounds { left: number; top: number; right: number; bottom: number }
-+
-+function rectBounds(rect: DOMRect): Bounds {
-+  return { left: rect.left, top: rect.top, right: rect.left + rect.width, bottom: rect.top + rect.height }
-+}
-+
-+function intersects(a: Bounds, b: Bounds): boolean {
-+  return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
-+}
-+
-+function sameRange(a: Range | null, b: Range | null): boolean {
-+  return a === b || (a !== null && b !== null && a.startContainer === b.startContainer
-+    && a.startOffset === b.startOffset && a.endContainer === b.endContainer && a.endOffset === b.endOffset)
-+}
-+
-+function available(root: HTMLElement, target: Target): boolean {
-+  if (!root.isConnected || !root.contains(target.source) || !target.source.hasAttribute('data-text-interaction-source')) return false
-+  const view = root.ownerDocument.defaultView
-+  /* v8 ignore if -- Mounted browser content always has an owner window. */
-+  if (view === null) return false
-+  for (let node: HTMLElement | null = target.source; node !== null; node = node.parentElement) {
-+    const style = view.getComputedStyle(node)
-+    if (node.hidden || node.inert || node.hasAttribute('data-text-interaction-exclude')
-+      || style.display === 'none' || style.visibility === 'hidden') return false
-+  }
-+  return target.selection === null || (target.source.contains(target.selection.range.startContainer)
-+    && target.source.contains(target.selection.range.endContainer) && selectedText(target.selection) === target.text)
-+}
-+
-+function composerSeat(root: HTMLElement): HTMLElement | null {
-+  return root.closest('[data-conversation-scroll]')?.querySelector<HTMLElement>('[data-composer-seat]') ?? null
-+}
-+
-+function visibleBounds(root: HTMLElement, source: HTMLElement, view: Window): Bounds {
-+  const rootRect = rectBounds(root.getBoundingClientRect())
-+  const bounds: Bounds = {
-+    left: Math.max(0, rootRect.left), right: Math.min(view.innerWidth, rootRect.right), top: 0, bottom: view.innerHeight,
-+  }
-+  for (let node: HTMLElement | null = source; node !== null; node = node.parentElement) {
-+    const style = view.getComputedStyle(node)
-+    const rect = rectBounds(node.getBoundingClientRect())
-+    if (/(auto|scroll|hidden|clip)/u.test(style.overflowX)) {
-+      bounds.left = Math.max(bounds.left, rect.left)
-+      bounds.right = Math.min(bounds.right, rect.right)
-+    }
-+    if (/(auto|scroll|hidden|clip)/u.test(style.overflowY)) {
-+      bounds.top = Math.max(bounds.top, rect.top)
-+      bounds.bottom = Math.min(bounds.bottom, rect.bottom)
-+    }
-+  }
-+  const composer = composerSeat(root)?.getBoundingClientRect()
-+  if (composer !== undefined && composer.height > 0
-+    && composer.right > bounds.left && composer.left < bounds.right) {
-+    bounds.bottom = Math.min(bounds.bottom, composer.top)
-+  }
-+  return bounds
-+}
-+
-+/**
-+ * Own text interactions for one positioned content area and its local surface.
-+ * @param rootRef - existing content element with position: relative.
-+ * @param surfaceRef - absolute surface inside that element; only the selected Slot consumer is mounted.
-+ * @param dispatchInteraction - framework-injected plugin gesture dispatch.
-+ * @param registeredIds - live registered owners used to dismiss removed plugins.
-+ * @returns current owner and area-local selection actions.
-+ */
-+export function useTextInteraction(
-+  rootRef: RefObject<HTMLElement>, surfaceRef: RefObject<HTMLElement>,
-+  dispatchInteraction: (gesture: TextInteractionGesture) => string | null,
-+  registeredIds: readonly string[],
-+): TextInteractionBinding {
-+  const target = useRef<Target | null>(null)
-+  const [active, setActive] = useState<TextInteractionBinding['active']>(null)
-+  const dismiss = useCallback(() => {
-+    target.current = null
-+    if (surfaceRef.current !== null) surfaceRef.current.style.visibility = 'hidden'
-+    setActive(null)
-+  }, [surfaceRef])
-+  useEffect(dismiss, [registeredIds, dispatchInteraction, dismiss])
-+  const readText = useCallback(() => {
-+    const root = rootRef.current
-+    const current = target.current
-+    if (root === null || current === null || !available(root, current)) return null
-+    return current.selection === null ? null : selectedText(current.selection)
-+  }, [rootRef])
-+  const clearSelection = useCallback(() => { rootRef.current?.ownerDocument.getSelection()?.removeAllRanges() }, [rootRef])
-+
-+  const place = useCallback(() => {
-+    const root = rootRef.current
-+    const surface = surfaceRef.current
-+    const current = target.current
-+    if (root === null || surface === null || current === null) return
-+    if (!available(root, current)) { dismiss(); return }
-+    const view = root.ownerDocument.defaultView
-+    /* v8 ignore if -- Mounted browser content always has an owner window. */
-+    if (view === null) return
-+    const visible = visibleBounds(root, current.source, view)
-+    const selectionRects = current.selection === null ? [] : [...current.selection.range.getClientRects()]
-+    const fallback = current.selection?.range.getBoundingClientRect() ?? current.source.getBoundingClientRect()
-+    const rects = selectionRects.length === 0 ? [fallback] : selectionRects
-+    const sourceRect = current.source.getBoundingClientRect()
-+    const pointX = current.point === null ? 0 : sourceRect.left + current.point.x - current.source.scrollLeft
-+    const pointY = current.point === null ? 0 : sourceRect.top + current.point.y - current.source.scrollTop
-+    const anchor = current.point === null
-+      ? rects.map(rectBounds).find(rect => intersects(rect, visible))
-+      : { left: pointX, right: pointX + 1, top: pointY, bottom: pointY + 1 }
-+    if (anchor === undefined || !intersects(anchor, visible) || visible.right <= visible.left || visible.bottom <= visible.top) {
-+      surface.style.visibility = 'hidden'
-+      return
-+    }
-+    const gap = 8
-+    surface.style.maxWidth = `${visible.right - visible.left}px`
-+    surface.style.maxHeight = `${visible.bottom - visible.top}px`
-+    const size = surface.getBoundingClientRect()
-+    const x = current.point === null
-+      ? (Math.max(anchor.left, visible.left) + Math.min(anchor.right, visible.right) - size.width) / 2
-+      : anchor.left
-+    const above = anchor.top - gap - size.height
-+    const below = anchor.bottom + gap
-+    const preferredY = current.point === null && above >= visible.top ? above : below
-+    const left = Math.max(visible.left, Math.min(x, visible.right - size.width))
-+    const top = Math.max(visible.top, Math.min(preferredY, visible.bottom - size.height))
-+    const rootRect = root.getBoundingClientRect()
-+    const scaleX = root.offsetWidth === 0 ? 1 : rootRect.width / root.offsetWidth
-+    const scaleY = root.offsetHeight === 0 ? 1 : rootRect.height / root.offsetHeight
-+    surface.style.left = `${(left - rootRect.left) / scaleX - root.clientLeft + root.scrollLeft}px`
-+    surface.style.top = `${(top - rootRect.top) / scaleY - root.clientTop + root.scrollTop}px`
-+    surface.style.visibility = 'visible'
-+  }, [dismiss, rootRef, surfaceRef])
-+
-+  // The surface's measured dimensions are needed after its Slot owner renders, before paint.
-+  useLayoutEffect(place, [active, place])
-+  useEffect(() => {
-+    const root = rootRef.current
-+    const surface = surfaceRef.current
-+    if (root === null || surface === null) return
-+    const document = root.ownerDocument
-+    const view = document.defaultView
-+    /* v8 ignore if -- Mounted browser content always has an owner window. */
-+    if (view === null) return
-+    let pointerSelecting = false
-+    let keyboardSelecting = false
-+    let selectionChangedDuringGesture = false
-+    let previousRange: Range | null = null
-+    let frame: number | undefined
-+    const schedulePlacement = (): void => {
-+      if (target.current === null || frame !== undefined) return
-+      frame = view.requestAnimationFrame(() => { frame = undefined; place() })
-+    }
-+    const dispatch = (trigger: TextInteractionTrigger, next: Target, event: Event): void => {
-+      if (!available(root, next)) return
-+      const id = dispatchInteraction({
-+        trigger, hasSelection: next.selection !== null,
-+        readText: () => next.text,
-+        preventDefault: () => { event.preventDefault() },
-+      })
-+      if (id === null) return
-+      target.current = next
-+      setActive({ id, trigger })
-+    }
-+    const updateSelection = (event: Event): void => {
-+      if (pointerSelecting || keyboardSelecting) { selectionChangedDuringGesture = true; return }
-+      if (target.current !== null && target.current.point !== null) return
-+      if (target.current !== null && surface.contains(document.activeElement)) return
-+      const selection = readTextSelection(root, document.getSelection())
-+      const range = selection?.range ?? null
-+      if (!selectionChangedDuringGesture && sameRange(previousRange, range)) return
-+      selectionChangedDuringGesture = false
-+      previousRange = range?.cloneRange() ?? null
-+      dismiss()
-+      if (selection === null) return
-+      const text = selectedText(selection)
-+      if (text === null) return
-+      dispatch('selection', { source: selection.source, selection: { ...selection, range: selection.range.cloneRange() }, text, point: null }, event)
-+    }
-+    const insideSurface = (event: Event): boolean => event.composedPath().includes(surface)
-+    const pointerDown = (event: PointerEvent): void => {
-+      if (insideSurface(event)) return
-+      const selection = document.getSelection()
-+      previousRange = selection?.rangeCount === 1 ? selection.getRangeAt(0).cloneRange() : null
-+      dismiss()
-+      selectionChangedDuringGesture = false
-+      pointerSelecting = event.button === 0 && event.target instanceof Node && root.contains(event.target)
-+    }
-+    const pointerUp = (event: PointerEvent): void => {
-+      if (!pointerSelecting) return
-+      pointerSelecting = false
-+      updateSelection(event)
-+    }
-+    const cancel = (): void => { pointerSelecting = false; keyboardSelecting = false; dismiss() }
-+    const keyDown = (event: KeyboardEvent): void => {
-+      if (event.key === 'Escape') { cancel(); return }
-+      if (insideSurface(event) || !(event.target instanceof Node) || !root.contains(event.target)) return
-+      if (event.key === 'Shift' || event.shiftKey) { keyboardSelecting = true; dismiss() }
-+    }
-+    const keyUp = (event: KeyboardEvent): void => {
-+      if (!keyboardSelecting || (event.key !== 'Shift' && event.shiftKey)) return
-+      keyboardSelecting = false
-+      updateSelection(event)
-+    }
-+    const contextMenu = (event: MouseEvent): void => {
-+      if (insideSurface(event)) return
-+      const element = event.target instanceof Element ? event.target : null
-+      const source = element?.closest<HTMLElement>('[data-text-interaction-source]')
-+      if (source === undefined || source === null || !root.contains(source)
-+        || element?.closest('[data-text-interaction-exclude], button, input, textarea, [contenteditable="true"]')) return
-+      pointerSelecting = false
-+      dismiss()
-+      const selected = readTextSelection(root, document.getSelection())
-+      const keyboard = event.clientX === 0 && event.clientY === 0
-+      const inSelection = selected?.source === source && (keyboard || [...selected.range.getClientRects()].some(rect =>
-+        event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom))
-+      const selection = inSelection ? selected : null
-+      const bounds = source.getBoundingClientRect()
-+      dispatch('contextmenu', {
-+        source, selection: selection === null ? null : { ...selection, range: selection.range.cloneRange() },
-+        text: selection === null ? null : selectedText(selection),
-+        point: {
-+          x: (keyboard ? 0 : event.clientX - bounds.left) + source.scrollLeft,
-+          y: (keyboard ? 0 : event.clientY - bounds.top) + source.scrollTop,
-+        },
-+      }, event)
-+    }
-+    document.addEventListener('selectionchange', updateSelection)
-+    document.addEventListener('pointerdown', pointerDown, true)
-+    document.addEventListener('pointerup', pointerUp)
-+    document.addEventListener('pointercancel', cancel)
-+    document.addEventListener('keydown', keyDown)
-+    document.addEventListener('keyup', keyUp)
-+    document.addEventListener('scroll', schedulePlacement, true)
-+    root.addEventListener('contextmenu', contextMenu)
-+    view.addEventListener('resize', schedulePlacement)
-+    view.addEventListener('blur', cancel)
-+    return () => {
-+      document.removeEventListener('selectionchange', updateSelection)
-+      document.removeEventListener('pointerdown', pointerDown, true)
-+      document.removeEventListener('pointerup', pointerUp)
-+      document.removeEventListener('pointercancel', cancel)
-+      document.removeEventListener('keydown', keyDown)
-+      document.removeEventListener('keyup', keyUp)
-+      document.removeEventListener('scroll', schedulePlacement, true)
-+      root.removeEventListener('contextmenu', contextMenu)
-+      view.removeEventListener('resize', schedulePlacement)
-+      view.removeEventListener('blur', cancel)
-+      if (frame !== undefined) view.cancelAnimationFrame(frame)
-+    }
-+  }, [dismiss, place, rootRef, surfaceRef, dispatchInteraction])
-+  useEffect(() => {
-+    const root = rootRef.current
-+    const surface = surfaceRef.current
-+    if (active === null || root === null || surface === null) return
-+    const view = root.ownerDocument.defaultView
-+    /* v8 ignore if -- Mounted browser content always has an owner window. */
-+    if (view === null) return
-+    let frame: number | undefined
-+    const schedule = (): void => {
-+      if (frame !== undefined) return
-+      frame = view.requestAnimationFrame(() => { frame = undefined; place() })
-+    }
-+    const resize = new ResizeObserver(schedule)
-+    resize.observe(root)
-+    resize.observe(surface)
-+    const composer = composerSeat(root)
-+    if (composer !== null) resize.observe(composer)
-+    const mutations = new MutationObserver((records) => {
-+      if (records.some(record => !surface.contains(record.target))) schedule()
-+    })
-+    mutations.observe(root, { childList: true, subtree: true, characterData: true, attributes: true })
-+    return () => {
-+      resize.disconnect()
-+      mutations.disconnect()
-+      if (frame !== undefined) view.cancelAnimationFrame(frame)
-+    }
-+  }, [active, place, rootRef, surfaceRef])
-+  return { active, dismiss, readText, clearSelection }
-+}
-diff --git a/packages/client/ui-chat/src/client/chat/text-selection.ts b/packages/client/ui-chat/src/client/chat/text-selection.ts
-new file mode 100644
-index 0000000000..bc3ae4dec0
---- /dev/null
-+++ b/packages/client/ui-chat/src/client/chat/text-selection.ts
-@@ -0,0 +1,180 @@
-+/** DOM selection validation and visible-text projection, independent of business actions. */
-+
-+const PROJECTED_BLOCK_TAGS = new Set([
-+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION',
-+  'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'LI', 'MAIN',
-+  'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'TFOOT', 'THEAD', 'TR', 'UL',
-+])
-+const PROJECTED_CELL_TAGS = new Set(['TD', 'TH'])
-+
-+function excluded(element: Element): boolean {
-+  if (element.matches('.katex-mathml, [data-text-interaction-exclude], [hidden], .sr-only')) return true
-+  if (element.matches('[aria-hidden="true"]') && !element.matches('.katex-html')) return true
-+  return element.tagName === 'BUTTON' && element.parentElement?.tagName !== 'CODE'
-+}
-+
-+function projectedBoundary(node: Node): '\n' | '\t' | '' {
-+  if (!(node instanceof Element)) return ''
-+  if (PROJECTED_CELL_TAGS.has(node.tagName)) return '\t'
-+  return PROJECTED_BLOCK_TAGS.has(node.tagName) ? '\n' : ''
-+}
-+
-+function projectedSeparator(previous: Node, current: Node): '\n' | '\t' | '' {
-+  const left = projectedBoundary(previous)
-+  const right = projectedBoundary(current)
-+  if (left === '\n' || right === '\n') return '\n'
-+  return left === '\t' || right === '\t' ? '\t' : ''
-+}
-+
-+interface ProjectedText {
-+  readonly text: string
-+  readonly offsets: readonly number[]
-+}
-+
-+function projectedText(node: Text): ProjectedText {
-+  const source = node.data
-+  const parent = node.parentElement
-+  const view = node.ownerDocument.defaultView
-+  const whiteSpace = parent === null || view === null ? '' : view.getComputedStyle(parent).whiteSpace
-+  const preservesBreaks = whiteSpace === 'pre' || whiteSpace === 'pre-wrap'
-+    || whiteSpace === 'pre-line' || whiteSpace === 'break-spaces'
-+  const offsets = new Array<number>(source.length + 1).fill(0)
-+  const structuralWhitespace = !preservesBreaks
-+    && /^[\t\n\f\r ]*$/u.test(source)
-+    && [node.previousSibling, node.nextSibling].some(
-+      sibling => sibling !== null && projectedBoundary(sibling) !== '',
-+    )
-+  if (structuralWhitespace) return { text: '', offsets }
-+  let text = ''
-+  let cursor = 0
-+  if (!preservesBreaks && node.previousSibling instanceof HTMLElement
-+    && node.previousSibling.tagName === 'BR' && source.startsWith('\n')) {
-+    cursor = 1
-+  }
-+  while (cursor < source.length) {
-+    const softBreak = preservesBreaks ? null : /^[ \t]*[\r\n]+[ \t]*/u.exec(source.slice(cursor))
-+    if (softBreak !== null) {
-+      const end = cursor + softBreak[0].length
-+      for (let index = cursor; index < end; index++) offsets[index] = text.length
-+      text += ' '
-+      offsets[end] = text.length
-+      cursor = end
-+      continue
-+    }
-+    offsets[cursor] = text.length
-+    text += source.charAt(cursor)
-+    cursor += 1
-+    offsets[cursor] = text.length
-+  }
-+  return { text, offsets }
-+}
-+
-+interface ProjectedTextSpan {
-+  readonly node: Text
-+  readonly start: number
-+  readonly offsets: readonly number[]
-+}
-+
-+interface ProjectedFragment {
-+  readonly text: string
-+  readonly spans: readonly ProjectedTextSpan[]
-+  readonly boundaries: readonly (readonly [Node, readonly number[]])[]
-+}
-+
-+function projectedFragment(node: Node): ProjectedFragment {
-+  if (node.nodeType === Node.TEXT_NODE) {
-+    const projected = projectedText(node as Text)
-+    return {
-+      text: projected.text,
-+      spans: projected.offsets.length <= 1
-+        ? []
-+        : [{ node: node as Text, start: 0, offsets: projected.offsets }],
-+      boundaries: [],
-+    }
-+  }
-+  if (!(node instanceof Element)) {
-+    return { text: '', spans: [], boundaries: [] }
-+  }
-+  if (excluded(node)) return { text: '', spans: [], boundaries: [] }
-+  if (node.tagName === 'BR') return { text: '\n', spans: [], boundaries: [] }
-+  let text = ''
-+  let previous: Node | null = null
-+  const spans: ProjectedTextSpan[] = []
-+  const boundaries: Array<readonly [Node, readonly number[]]> = []
-+  const offsets = new Array<number>(node.childNodes.length + 1).fill(0)
-+  for (const [index, child] of [...node.childNodes].entries()) {
-+    const fragment = projectedFragment(child)
-+    if (fragment.text !== '' && previous !== null) {
-+      const separator = projectedSeparator(previous, child)
-+      const needsSeparator = separator === '\n'
-+        ? !text.endsWith('\n') && !fragment.text.startsWith('\n')
-+        : separator === '\t' && !/[\t\n]$/u.test(text) && !/^[\t\n]/u.test(fragment.text)
-+      if (needsSeparator) text += separator
-+    }
-+    offsets[index] = text.length
-+    const base = text.length
-+    text += fragment.text
-+    for (const span of fragment.spans) {
-+      spans.push({ node: span.node, start: base + span.start, offsets: span.offsets })
-+    }
-+    for (const [owner, childOffsets] of fragment.boundaries) {
-+      boundaries.push([owner, childOffsets.map(offset => base + offset)])
-+    }
-+    if (fragment.text !== '') previous = child
-+    offsets[index + 1] = text.length
-+  }
-+  boundaries.push([node, offsets])
-+  return { text, spans, boundaries }
-+}
-+
-+function projectedOffset(
-+  projection: ProjectedFragment,
-+  container: Node,
-+  offset: number,
-+): number | null {
-+  if (container.nodeType === Node.TEXT_NODE) {
-+    const span = projection.spans.find(candidate => candidate.node === container)
-+    const projected = span?.offsets[offset]
-+    return span === undefined || projected === undefined ? null : span.start + projected
-+  }
-+  const boundaries = projection.boundaries.find(([owner]) => owner === container)?.[1]
-+  return boundaries?.[offset] ?? null
-+}
-+
-+/** One browser range contained by an enabled text source. */
-+export interface TextSelection {
-+  readonly source: HTMLElement
-+  readonly range: Range
-+}
-+
-+/**
-+ * Find a single noncollapsed selection inside one enabled source.
-+ * @param root - mounted interaction area.
-+ * @param selection - browser selection in that area's document.
-+ * @returns the selected source and range, or null across sources and excluded content.
-+ */
-+export function readTextSelection(root: HTMLElement, selection: Selection | null): TextSelection | null {
-+  if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed) return null
-+  const range = selection.getRangeAt(0)
-+  const sourceOf = (node: Node): HTMLElement | null =>
-+    (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>('[data-text-interaction-source]') ?? null
-+  const source = sourceOf(range.startContainer)
-+  if (source === null || source !== sourceOf(range.endContainer) || !root.contains(source)
-+    || source.closest('[hidden], [inert], [data-text-interaction-exclude]') !== null) return null
-+  return { source, range }
-+}
-+
-+/**
-+ * Project selected DOM text with visible block boundaries and without renderer chrome.
-+ * @param selection - range and its source, obtained through readTextSelection.
-+ * @returns trimmed visible text; empty or excluded selections return null.
-+ */
-+export function selectedText(selection: TextSelection): string | null {
-+  const { source, range } = selection
-+  const projection = projectedFragment(source)
-+  const start = projectedOffset(projection, range.startContainer, range.startOffset)
-+  const end = projectedOffset(projection, range.endContainer, range.endOffset)
-+  if (start === null || end === null) return null
-+  const text = projection.text.slice(start, end).trim()
-+  return text === '' ? null : text
-+}
-diff --git a/packages/client/ui-chat/src/client/contract/slots.ts b/packages/client/ui-chat/src/client/contract/slots.ts
-index 72be63b686..d804950544 100644
---- a/packages/client/ui-chat/src/client/contract/slots.ts
-+++ b/packages/client/ui-chat/src/client/contract/slots.ts
-@@ -9,6 +9,7 @@ import type {
-   CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
-   ConversationGroupData, GroupSnapshot,
-   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
-+  TextInteractionGesture, TextInteractionSurface,
- } from '@deepseek-ai/dsh-client-ui-conversation/client'
- import type {
-   HostObservable, InjectFace, KeyedSnapshotSelectorHook, PropsLocale, PropsRenderSlots, PropsRuntime,
-@@ -302,7 +303,11 @@ export interface PerformanceUsageInjected {
+ /** The JavaScript and native real paths of an existing directory; none for a directory that no longer exists. */
+ function realSpellings(path: string): string[] {
+   try {
++    // Only Windows distinguishes JS realpath from native realpath (8.3 short paths / junctions).
++    if (process.platform !== 'win32') return [fastRealpathSync(path)]
+     // A packed worker's file system has no native realpath.
+     const native: unknown = Reflect.get(realpathSync, 'native')
+     return [realpathSync(path), ...typeof native === 'function' ? [String(Reflect.apply(native, realpathSync, [path]))] : []]
+@@ -185,31 +193,41 @@ function realSpellings(path: string): string[] {
  
- /** Business callbacks injected into the Chat view. */
- export interface ChatViewInjected {
-+  /** Dispatch one gesture to the Conversation plugin registry. */
-+  dispatchInteraction: (gesture: TextInteractionGesture) => string | null
-   hooks: {
-+    /** Live plugin IDs; removed plugins dismiss their active surface. */
-+    interactionIds: ObservableSnapshot<readonly string[]>
-     /** Live presentation policy derived from the accepted work-details mode. */
-     presentation: ObservableSnapshot<ChatPresentationPolicy>
-   }
-@@ -355,7 +360,7 @@ export type ChatFlowSlotProps =
- /** Full Chat view props. */
- export type ChatViewSlotProps =
-   PropsRuntime<'conversation.view'>
--  & PropsRenderSlots<'conversation.chat.flow'>
-+  & PropsRenderSlots<'conversation.chat.flow' | 'conversation.chat.text-interaction'>
-   & PropsStore<ChatStore>
-   & InjectFace<ChatViewInjected>
-   & PropsLocale<'chat'>
-@@ -393,6 +398,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
- 
-   interface SlotMap {
-     /** Ordered Chat rows and local echoes with viewport-bound visibility hooks. */
-+    /** Area-local text gestures and surfaces; each consumer registers its own synchronous admission. */
-+    'conversation.chat.text-interaction': { kind: 'keyed'; scope: 'session'; owner: TextInteractionSurface }
-+
-     'conversation.chat.flow': {
-       kind: 'single'
-       scope: 'session'
-diff --git a/packages/client/ui-conversation/src/client/contract/input.ts b/packages/client/ui-conversation/src/client/contract/input.ts
-index c01ed5f99f..3ea48c5cbb 100644
---- a/packages/client/ui-conversation/src/client/contract/input.ts
-+++ b/packages/client/ui-conversation/src/client/contract/input.ts
-@@ -262,6 +262,12 @@ export interface InputActions {
-    * @returns false when the draft changed or submission locked the editor.
-    */
-   insertText(text: string, span: TokenSpan): boolean
-+  /**
-+   * Insert a quoted selection as a Markdown blockquote at the caret.
-+   * @param text - the quoted selection.
-+   * @returns whether the quote was applied.
-+   */
-+  insertQuote(text: string): boolean
-   /** Replace the whole draft with plain text, removing inline reference chips. */
-   setDraft(text: string): void
-   /** Write the current semantic document through the mounted persistence callback. */
-diff --git a/packages/client/ui-conversation/src/client/contract/text-interaction.ts b/packages/client/ui-conversation/src/client/contract/text-interaction.ts
-new file mode 100644
-index 0000000000..7f1707d61b
---- /dev/null
-+++ b/packages/client/ui-conversation/src/client/contract/text-interaction.ts
-@@ -0,0 +1,35 @@
-+/** Conversation text gestures and plugin-owned action surfaces. */
-+import type { SessionId } from '@deepseek-ai/dsh-session/types'
-+
-+/** Browser gesture offered to text interaction consumers. */
-+export type TextInteractionTrigger = 'selection' | 'contextmenu'
-+
-+/** Synchronous browser gesture; reading text does not imply source-data offsets. */
-+export interface TextInteractionGesture {
-+  readonly trigger: TextInteractionTrigger
-+  readonly hasSelection: boolean
-+  readonly readText: () => string | null
-+  /** Cancel the originating browser event during dispatch only. */
-+  readonly preventDefault: () => void
-+}
-+
-+/** Scoped gesture offered to one registered plugin. */
-+export interface TextInteractionRequest extends TextInteractionGesture {
-+  readonly sessionId: SessionId
-+  /** Select this plugin's keyed surface for the current gesture. */
-+  readonly open: () => void
-+}
-+
-+/** One consumer whose ID also names its keyed Slot renderer. */
-+export interface TextInteractionDefinition {
-+  readonly id: string
-+  readonly onInteraction: (request: TextInteractionRequest) => void
-+}
-+
-+/** Area-local actions provided to the currently selected plugin component. */
-+export interface TextInteractionSurface {
-+  readonly trigger: TextInteractionTrigger
-+  readonly dismiss: () => void
-+  readonly readText: () => string | null
-+  readonly clearSelection: () => void
-+}
-diff --git a/packages/client/ui-conversation/src/client/conversation/assembly.ts b/packages/client/ui-conversation/src/client/conversation/assembly.ts
-index b6cfcd6318..e863eb3b44 100644
---- a/packages/client/ui-conversation/src/client/conversation/assembly.ts
-+++ b/packages/client/ui-conversation/src/client/conversation/assembly.ts
-@@ -24,6 +24,7 @@ import { ConversationEventRegistry } from './event-registry.ts'
- import { HistoricalImageCache } from './historical-images.ts'
- import { ConversationViewRegistry } from './view-registry.ts'
- import { ConversationGroupRegistry } from './group-registry.ts'
-+import { ConversationInteractionRegistry } from './interaction-registry.ts'
- import { UserTextRegistry } from './user-text-registry.ts'
- 
- /** Observable faces published for one Session's Conversation assembly. */
-@@ -193,6 +194,8 @@ export class UiConversation extends Service {
-   readonly groups: ConversationGroupRegistry
-   /** Pure text rules and parser snapshots, independent of durable Session assembly. */
-   readonly userText: UserTextRegistry
-+  /** Plugin-contributed text gestures and their admission rules. */
-+  readonly interactions: ConversationInteractionRegistry
-   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
-   private readonly images: HistoricalImageCache
- 
-@@ -206,6 +209,7 @@ export class UiConversation extends Service {
-     this.views = new ConversationViewRegistry(ctx)
-     this.groups = new ConversationGroupRegistry(ctx, this.views)
-     this.userText = new UserTextRegistry(ctx)
-+    this.interactions = new ConversationInteractionRegistry(ctx)
-     this.images = new HistoricalImageCache(ctx, sessions)
-     const rebuild = (): void => {
-       for (const record of this.bindings.values) record.binding.rebuild()
-diff --git a/packages/client/ui-conversation/src/client/conversation/interaction-registry.ts b/packages/client/ui-conversation/src/client/conversation/interaction-registry.ts
-new file mode 100644
-index 0000000000..bd909da841
---- /dev/null
-+++ b/packages/client/ui-conversation/src/client/conversation/interaction-registry.ts
-@@ -0,0 +1,55 @@
-+/** Plugin-owned text gesture handlers, scoped by the dispatching conversation. */
-+import type { SessionId } from '@deepseek-ai/dsh-session/types'
-+import type { TextInteractionDefinition, TextInteractionGesture } from '../contract/text-interaction.ts'
-+import { ConversationDefinitionRegistry } from './definition-registry.ts'
-+
-+/** Effect-owned registrations; active surfaces belong to individual Chat views. */
-+export class ConversationInteractionRegistry extends ConversationDefinitionRegistry<TextInteractionDefinition> {
-+  private ids: readonly string[] = []
-+
-+  /**
-+   * Register a synchronous handler and its keyed renderer identity.
-+   * @param definition - uniquely named plugin handler.
-+   * @returns idempotent disposer tied to the registering plugin's lifetime.
-+   */
-+  register(definition: TextInteractionDefinition): () => void {
-+    if (definition.id === '') throw new Error('text interaction ID must not be empty')
-+    return this.registerDefinition(definition.id, definition,
-+      `Duplicate text interaction: ${definition.id}`, `uiConversation.interactions.register(${JSON.stringify(definition.id)})`)
-+  }
-+
-+  /**
-+   * Offer a gesture until one handler opens its surface; opening never prevents browser defaults.
-+   * @param sessionId - conversation where the gesture occurred.
-+   * @param gesture - synchronous access to the browser event and DOM text.
-+   * @returns selected renderer ID, or null when no plugin opens a surface.
-+   */
-+  dispatch(sessionId: SessionId, gesture: TextInteractionGesture): string | null {
-+    for (const definition of this.entries()) {
-+      const state = { opened: false }
-+      let dispatching = true
-+      try {
-+        definition.onInteraction({
-+          ...gesture, sessionId,
-+          open: () => { if (dispatching) state.opened = true },
-+          preventDefault: () => { if (dispatching) gesture.preventDefault() },
-+        })
-+      } finally { dispatching = false }
-+      if (state.opened) return definition.id
-+    }
-+    return null
-+  }
-+
-+  /**
-+   * Observe registration changes so Chat views can dismiss stale surfaces.
-+   * @returns stable IDs until the registry changes.
-+   */
-+  getSnapshot(): readonly string[] {
-+    return this.ids
-+  }
-+
-+  protected override refresh(): void {
-+    this.ids = [...this.definitions.keys()]
-+    super.refresh()
-+  }
-+}
-diff --git a/packages/client/ui-conversation/src/client/index.ts b/packages/client/ui-conversation/src/client/index.ts
-index 08a7432e1e..1413260240 100644
---- a/packages/client/ui-conversation/src/client/index.ts
-+++ b/packages/client/ui-conversation/src/client/index.ts
-@@ -113,3 +113,6 @@ declare module '@deepseek-ai/cordis' {
-     uiConversation: import('./conversation/assembly.ts').UiConversation
+ function canonicalPath(path: string): string {
+   try {
+-    return realpathSync(path)
++    return fastRealpathSync(path)
+   } catch {
+     // A runtime resolution may name a profile scope before that directory is materialized.
+     return resolve(path)
    }
  }
-+
-+export type { TextInteractionDefinition, TextInteractionGesture, TextInteractionRequest, TextInteractionSurface, TextInteractionTrigger } from './contract/text-interaction.ts'
-+export type { ConversationInteractionRegistry } from './conversation/interaction-registry.ts'
-diff --git a/packages/client/ui-conversation/src/client/input/editor/QuoteNode.tsx b/packages/client/ui-conversation/src/client/input/editor/QuoteNode.tsx
-new file mode 100644
-index 0000000000..ecd42af89d
---- /dev/null
-+++ b/packages/client/ui-conversation/src/client/input/editor/QuoteNode.tsx
-@@ -0,0 +1,152 @@
-+/** Atomic composer quote node and whole-node removal command. */
-+
-+import type { JSX } from 'react'
-+import { QuotePreview } from '@deepseek-ai/dsh-client-ui-primitives'
-+import { formatQuoteText } from '@deepseek-ai/dsh-client-ui-primitives'
-+import type {
-+  EditorConfig, LexicalEditor, LexicalNode, NodeKey, SerializedLexicalNode, Spread,
-+} from 'lexical'
-+import { createCommand, DecoratorNode } from 'lexical'
-+
-+/** Localized non-persisted labels applied by the owning input shell. */
-+export interface QuoteNodeLabels {
-+  readonly remove: string
-+}
-+
-+const EMPTY_LABELS: QuoteNodeLabels = { remove: '' }
-+
-+/** JSON form used only by Lexical's editor-state APIs, not browser persistence. */
-+export type SerializedQuoteNode = Spread<{
-+  text: string
-+}, SerializedLexicalNode>
-+
-+/** Remove one quote occurrence by its Lexical identity. */
-+export const REMOVE_QUOTE_COMMAND = createCommand<NodeKey>('REMOVE_QUOTE_COMMAND')
-+
-+/** Pure React face of one quote node. */
-+export function QuoteNodeView({ editor, nodeKey, text, labels }: {
-+  readonly editor: LexicalEditor
-+  readonly nodeKey: NodeKey
-+  readonly text: string
-+  readonly labels: QuoteNodeLabels
-+}) {
-+  return (
-+    <QuotePreview
-+      text={text}
-+      removal={{
-+        label: labels.remove,
-+        onRemove: () => { editor.dispatchCommand(REMOVE_QUOTE_COMMAND, nodeKey) },
-+      }}
-+    />
-+  )
-+}
-+
-+/** One selected transcript range represented as an atomic inline decorator. */
-+export class QuoteNode extends DecoratorNode<JSX.Element> {
-+  __text: string
-+  __labels: QuoteNodeLabels
-+
-+  /** Lexical node registry type tag. */
-+  static override getType(): string {
-+    return 'quote'
-+  }
-+
-+  /** @param node - node to clone. @returns a copy carrying the same NodeKey. */
-+  static override clone(node: QuoteNode): QuoteNode {
-+    return new QuoteNode(
-+      node.__text,
-+      node.__labels,
-+      node.__key,
-+    )
-+  }
-+
-+  /** @param json - serialized editor node. @returns a fresh node with default runtime labels. */
-+  static override importJSON(json: SerializedQuoteNode): QuoteNode {
-+    return new QuoteNode(json.text)
-+  }
-+
-+  /**
-+   * @param text - selected text.
-+   * @param labels - runtime-only localized labels.
-+   * @param key - Lexical clone-path key; absent for fresh nodes.
-+   */
-+  constructor(
-+    text: string,
-+    labels: QuoteNodeLabels = EMPTY_LABELS,
-+    key?: NodeKey,
-+  ) {
-+    super(key)
-+    this.__text = text
-+    this.__labels = labels
-+  }
-+
-+  /** Serialize the quote data without its runtime presentation state. */
-+  override exportJSON(): SerializedQuoteNode {
-+    return {
-+      ...super.exportJSON(),
-+      type: 'quote',
-+      version: 1,
-+      text: this.__text,
+ 
+-function prefixes(path: string): readonly string[] {
++function prefixes(path: string, canonical: string = canonicalPath(path)): readonly string[] {
+   const configured = resolve(path) + sep
+-  const canonical = canonicalPath(path) + sep
+-  return canonical === configured ? [configured] : [configured, canonical]
++  const resolvedCanonical = canonical + sep
++  return resolvedCanonical === configured ? [configured] : [configured, resolvedCanonical]
+ }
+ 
+ function compileResolution(resolution: RuntimeResolution): CompiledResolution {
++  const canonicalCache = new Map<string, string>()
++  const memoCanonical = (path: string): string => {
++    let cached = canonicalCache.get(path)
++    if (cached === undefined) {
++      cached = canonicalPath(path)
++      canonicalCache.set(path, cached)
 +    }
++    return cached
 +  }
-+
-+  /** Mount one non-editable inline host. */
-+  override createDOM(_config: EditorConfig): HTMLElement {
-+    const element = document.createElement('span')
-+    element.setAttribute('data-composer-quote', '')
-+    element.setAttribute('contenteditable', 'false')
-+    return element
-+  }
-+
-+  /** Updates reuse the existing host element. */
-+  override updateDOM(): boolean {
-+    return false
-+  }
-+
-+  /** Quotes flow with draft text and wrap at their own text boundary. */
-+  override isInline(): boolean {
-+    return true
-+  }
-+
-+  /** Arrow movement crosses the quote without entering a NodeSelection. */
-+  override isKeyboardSelectable(): boolean {
-+    return false
-+  }
-+
-+  /** Clipboard text is the exact model-visible Markdown blockquote. */
-+  override getTextContent(): string {
-+    return formatQuoteText(this.__text)
-+  }
-+
-+  /** Selected visible quote text. */
-+  getQuoteText(): string {
-+    return this.getLatest().__text
-+  }
-+
-+  /** Update the localized remove label without changing persisted quote data. */
-+  setLabels(labels: QuoteNodeLabels): void {
-+    if (this.getLatest().__labels.remove !== labels.remove) this.getWritable().__labels = labels
-+  }
-+
-+  /** Render the quote body and its independent close control. */
-+  override decorate(editor: LexicalEditor): JSX.Element {
-+    return (
-+      <QuoteNodeView
-+        editor={editor}
-+        nodeKey={this.__key}
-+        text={this.__text}
-+        labels={this.__labels}
-+      />
-+    )
-+  }
-+}
-+
-+/** @param text - selected quote text. @param labels - runtime labels. @returns a fresh node. */
-+export function $createQuoteNode(text: string, labels: QuoteNodeLabels): QuoteNode {
-+  return new QuoteNode(text, labels)
-+}
-+
-+/** @param node - possible Lexical node. @returns whether it is a QuoteNode. */
-+export function $isQuoteNode(node: LexicalNode | null | undefined): node is QuoteNode {
-+  return node instanceof QuoteNode
-+}
-diff --git a/packages/client/ui-conversation/src/client/input/facade.ts b/packages/client/ui-conversation/src/client/input/facade.ts
-index 1965b30d12..928e83bdd7 100644
---- a/packages/client/ui-conversation/src/client/input/facade.ts
-+++ b/packages/client/ui-conversation/src/client/input/facade.ts
-@@ -128,6 +128,13 @@ export class SessionInputShell implements SessionInput {
-       if (span.draftRev !== this.rev) return false
-       return this.draftEditor.insertAsyncText(span, text)
-     },
-+    insertQuote: (text) => {
-+      if (this.snapshot.phase === 'adjudicating' || this.snapshot.phase === 'submitting' || this.disposed) return false
-+      const quoted = text.replace(/\r\n?/gu, '\n').trim()
-+      if (quoted === '') return false
-+      const block = quoted.split('\n').map(line => `> ${line}`).join('\n')
-+      return this.draftEditor.insertAsyncText(this.caretSpan(), `${block}\n\n`)
-+    },
-     setDraft: (text) => { this.setDraft(text) },
-     persistDraft: () => { this.persistCurrentDraft() },
-     addAttachments: ids => this.addAttachments(ids),
-diff --git a/packages/client/ui-primitives/src/QuotePreview.module.css b/packages/client/ui-primitives/src/QuotePreview.module.css
-new file mode 100644
-index 0000000000..1418d8393c
---- /dev/null
-+++ b/packages/client/ui-primitives/src/QuotePreview.module.css
-@@ -0,0 +1,101 @@
-+.quote {
-+  display: inline-flex;
-+  align-items: baseline;
-+  gap: 4px;
-+  box-sizing: border-box;
-+  max-width: min(80%, 300px);
-+  margin: 0;
-+  padding: 0;
-+  vertical-align: baseline;
-+  color: var(--dsw-alias-state-business-primary);
-+  font-size: var(--dsh-content-font-size, 14px);
-+  line-height: calc(20px + var(--dsh-content-font-delta, 0px));
-+}
-+
-+.popoverText {
-+  display: block;
-+  padding: 8px 10px;
-+  color: var(--dsw-alias-label-primary);
-+  font-size: 14px;
-+  line-height: 20px;
-+  overflow-wrap: anywhere;
-+  white-space: pre-wrap;
-+}
-+
-+.source {
-+  min-width: 0;
-+  padding: 0;
-+  border: none;
-+  outline: none;
-+  background: none;
-+  color: inherit;
-+  font: inherit;
-+  line-height: inherit;
-+  text-align: left;
-+  overflow: hidden;
-+  text-overflow: ellipsis;
-+  white-space: nowrap;
-+}
-+
-+.marker,
-+.remove {
-+  display: grid;
-+  place-items: center;
-+  align-self: center;
-+  flex: none;
-+  width: 16px;
-+  height: 16px;
-+  padding: 0;
-+  color: inherit;
-+  user-select: none;
-+}
-+
-+.marker {
-+  pointer-events: none;
-+}
-+
-+.remove {
-+  border: none;
-+  border-radius: 50%;
-+  corner-shape: round;
-+  background: transparent;
-+  cursor: pointer;
-+}
-+
-+.quoteMark,
-+.closeMark {
-+  grid-area: 1 / 1;
-+  transition: opacity 120ms ease;
-+}
-+
-+.closeMark {
-+  opacity: 0;
-+}
-+
-+.quote[data-removable]:focus-within .quoteMark {
-+  opacity: 0;
-+}
-+
-+.quote[data-removable]:focus-within .closeMark {
-+  opacity: 1;
-+}
-+
-+@media (hover: hover) {
-+  .quote[data-removable]:hover .quoteMark {
-+    opacity: 0;
-+  }
-+
-+  .quote[data-removable]:hover .closeMark {
-+    opacity: 1;
-+  }
-+}
-+
-+@media (hover: none) {
-+  .quote[data-removable] .quoteMark {
-+    opacity: 0;
-+  }
-+
-+  .quote[data-removable] .closeMark {
-+    opacity: 1;
-+  }
-+}
-diff --git a/packages/client/ui-primitives/src/QuotePreview.tsx b/packages/client/ui-primitives/src/QuotePreview.tsx
-new file mode 100644
-index 0000000000..e96ae31146
---- /dev/null
-+++ b/packages/client/ui-primitives/src/QuotePreview.tsx
-@@ -0,0 +1,102 @@
-+/** Shared compact presentation for draft and sent text quotes. */
-+
-+import { useLayoutEffect, useRef, useState } from 'react'
-+import type { JSX, MouseEvent as ReactMouseEvent } from 'react'
-+import { IconCloseOutlineRegular } from './icons/index.tsx'
-+import { HoverCard } from './HoverCard.tsx'
-+import css from './QuotePreview.module.css'
-+
-+function QuoteMarkIcon({ className }: { readonly className?: string | undefined }) {
-+  return (
-+    <svg width={16} height={16} className={className} viewBox="0 0 16 16" fill="none" aria-hidden>
-+      <g transform="translate(6.8 2.4)">
-+        <path d="M2.8125 0.583008L3.2002 1.16602C2.43912 1.6713 1.88491 2.41238 1.60547 3.25684H2.98926V6.70605H0V4.52148C1.96593e-05 2.70313 0.9109 1.00575 2.42578 0L2.8125 0.583008Z" fill="currentColor" />
-+        <path d="M7.50781 0.583008L7.89551 1.16602C7.13443 1.6713 6.58022 2.41238 6.30078 3.25684H7.68457V6.70605H4.69531V4.52148C4.69533 2.70313 5.60621 1.00575 7.12109 0L7.50781 0.583008Z" fill="currentColor" />
-+      </g>
-+    </svg>
-+  )
-+}
-+
-+/** Optional whole-quote removal control supplied by an editable owner. */
-+export interface QuotePreviewRemoval {
-+  /** Localized accessible name for the removal button. */
-+  readonly label: string
-+  /** Remove the complete owning quote node. */
-+  readonly onRemove: () => void
-+}
-+
-+/** Presentation inputs for one compact quote excerpt. */
-+export interface QuotePreviewProps {
-+  /** Exact selected text rendered inline and exposed in a popover while clipped. */
-+  readonly text: string
-+  /** Composer-only removal action; omit for inert sent quotes. */
-+  readonly removal?: QuotePreviewRemoval | undefined
-+}
-+
-+/**
-+ * Render one width-capped quote preview shared by editable drafts and sent messages.
-+ * Clipped excerpts open a content-sized, scrollable popover that fits within the viewport.
-+ * @param props - selected text and optional localized removal action.
-+ * @returns a non-navigating quote preview with a full-text popover only while clipped.
-+ */
-+export function QuotePreview({ text, removal }: QuotePreviewProps): JSX.Element {
-+  const sourceRef = useRef<HTMLSpanElement | null>(null)
-+  const [truncated, setTruncated] = useState(false)
-+  useLayoutEffect(() => {
-+    const source = sourceRef.current
-+    /* v8 ignore next -- the ref is attached before layout effects run. */
-+    if (source === null) return
-+    const measure = () => {
-+      const clipped = source.scrollWidth > source.clientWidth
-+      setTruncated(clipped)
++  const entries = new Map(resolution.entries.map(entry => [entry.name, { ...entry, realDir: memoCanonical(entry.packageDir) }]))
+   return {
+-    entries: new Map(resolution.entries.map(entry => [entry.name, { ...entry, realDir: canonicalPath(entry.packageDir) }])),
++    entries,
+     bundlePlugins: new Map((resolution.bundlePlugins ?? []).map(plugin => [plugin.name, plugin.bundleDir])),
+     profilesDir: resolution.profilesDir,
+     profileDir: resolution.profileDir,
+-    profilePaths: prefixes(resolution.profilesDir),
+-    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir),
++    profilePaths: prefixes(resolution.profilesDir, memoCanonical(resolution.profilesDir)),
++    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir, memoCanonical(resolution.profileDir)),
+     installationPaths: [...new Set(resolution.entries
+       .filter(entry => entry.scope === 'installation')
+-      .flatMap(entry => prefixes(entry.packageDir)))],
+-    linkedPaths: resolution.linkedRoots.flatMap(root => prefixes(root.realPath)),
++      .flatMap(entry => prefixes(entry.packageDir, memoCanonical(entry.packageDir))))],
++    linkedPaths: resolution.linkedRoots.flatMap(root => prefixes(root.realPath, memoCanonical(root.realPath))),
+     localPackageNames: new Set(resolution.localPackageNames),
+     esmRoutes: new Map(),
+     cjsRoutes: new Map(),
+diff --git a/packages/boot/app-boot/src/profile.ts b/packages/boot/app-boot/src/profile.ts
+index 748e5faa..db7ee28a 100644
+--- a/packages/boot/app-boot/src/profile.ts
++++ b/packages/boot/app-boot/src/profile.ts
+@@ -370,18 +370,55 @@ function collectInstallationScopePackages(
+   // BFS over the resolvable dependency graph; the visited set is the link
+   // map itself (first resolution wins, matching Node's own nearest-wins).
+   const queue: { anchor: string; manifest: ProfileManifest }[] = [{ anchor: canonicalAnchor, manifest: appManifest }]
+-  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
++  const searchPathsCache = new Map<string, string[]>()
++  const existingDirCache = new Map<string, boolean>()
++  const realDirCache = new Map<string, string>()
++  const cachedRealDir = (dir: string): string => {
++    let resolved = realDirCache.get(dir)
++    if (resolved === undefined) {
++      resolved = realModuleDirectory(dir)
++      realDirCache.set(dir, resolved)
 +    }
-+    measure()
-+    if (typeof ResizeObserver === 'undefined') return
-+    const observer = new ResizeObserver(measure)
-+    observer.observe(source)
-+    return () => { observer.disconnect() }
-+  }, [text])
-+  const remove = (event: ReactMouseEvent<HTMLButtonElement>): void => {
-+    event.preventDefault()
-+    event.stopPropagation()
-+    removal?.onRemove()
++    return resolved
 +  }
-+  const preview = (
-+    <span
-+      className={css.quote}
-+      data-quote-preview=""
-+      data-removable={removal === undefined ? undefined : ''}
-+    >
-+      {removal === undefined
-+        ? (
-+          <span className={css.marker} aria-hidden>
-+            <QuoteMarkIcon className={css.quoteMark} />
-+          </span>
-+        )
-+        : (
-+          <button
-+            type="button"
-+            className={css.remove}
-+            aria-label={removal.label}
-+            onPointerDown={(event) => { event.preventDefault(); event.stopPropagation() }}
-+            onKeyDown={(event) => { event.stopPropagation() }}
-+            onClick={remove}
-+          >
-+            <QuoteMarkIcon className={css.quoteMark} />
-+            <IconCloseOutlineRegular size={12} className={css.closeMark} />
-+          </button>
-+        )}
-+      <span ref={sourceRef} className={css.source} data-quote-preview-text="">{text}</span>
-+    </span>
-+  )
-+  return (
-+    <HoverCard
-+      inline
-+      grouped
-+      openDelayMs={0}
-+      disabled={!truncated}
-+      anchor={preview}
-+      content={<span className={css.popoverText} data-quote-popover="" aria-hidden="true">{text}</span>}
-+    />
-+  )
-+}
-diff --git a/packages/client/ui-primitives/src/index.ts b/packages/client/ui-primitives/src/index.ts
-index 18f9544405..309b9ebcf7 100644
---- a/packages/client/ui-primitives/src/index.ts
-+++ b/packages/client/ui-primitives/src/index.ts
-@@ -117,3 +117,6 @@ export {
- export { GuideArtworkBrowser, GuideArtworkFiles } from './guide-artwork.tsx'
- export { ImageLightbox } from './ImageLightbox.tsx'
- export type { ImageLightboxLabels } from './ImageLightbox.tsx'
-+export { QuotePreview } from './QuotePreview.tsx'
-+export type { QuotePreviewProps, QuotePreviewRemoval } from './QuotePreview.tsx'
-+export { formatQuoteText } from './markdown/quote-text.ts'
-diff --git a/packages/client/ui-primitives/src/markdown/quote-text.ts b/packages/client/ui-primitives/src/markdown/quote-text.ts
-new file mode 100644
-index 0000000000..603855d624
---- /dev/null
-+++ b/packages/client/ui-primitives/src/markdown/quote-text.ts
-@@ -0,0 +1,10 @@
-+/** Shared Markdown blockquote formatting for browser text. */
-+
-+/**
-+ * Project selected visible text as an ordinary Markdown blockquote.
-+ * @param text - selected visible text without quote markers.
-+ * @returns one `> `-prefixed line per normalized input line.
-+ */
-+export function formatQuoteText(text: string): string {
-+  return text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
-+}
-diff --git a/packages/session/message-quotes/README.i18n.yaml b/packages/session/message-quotes/README.i18n.yaml
-new file mode 100644
-index 0000000000..8d01daa025
---- /dev/null
-+++ b/packages/session/message-quotes/README.i18n.yaml
-@@ -0,0 +1,46 @@
-+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
-+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
-+# After editing either side, bring the other along and re-record with:
-+#   pnpm run verify-translation-pairing --write packages/session/message-quotes/README.md
-+/:
-+  en: 3747c4c75b3f49e0
-+  zh: 5b0b9248cb91d91b
-+/deepseek-ai-dsh-message-quotes:
-+  en: a98d2b6bfee45c56
-+  zh: 853c079ed4cdae27
-+/deepseek-ai-dsh-message-quotes/summary:
-+  en: a4646537fb9c8371
-+  zh: d4a008fe576720c6
-+/deepseek-ai-dsh-message-quotes/table-of-contents:
-+  en: d152484eb41ac6b4
-+  zh: 405b30feaf48c087
-+/deepseek-ai-dsh-message-quotes/use-this-package:
-+  en: 5a2c3edf0a026abe
-+  zh: aec2f54b6d833591
-+/deepseek-ai-dsh-message-quotes/understand-the-implementation:
-+  en: e5c91bdecff724e5
-+  zh: 655c2528d111ac32
-+/deepseek-ai-dsh-message-quotes/further-exploration:
-+  en: bcf07b5197b746ce
-+  zh: 206f79eb606baac7
-+/deepseek-ai-dsh-message-quotes/model-experience:
-+  en: 215e7ba838619b7b
-+  zh: a311da3843709f90
-+/deepseek-ai-dsh-message-quotes/model-experience/quoted-message-text:
-+  en: 4570ae90b328ddf5
-+  zh: 5c2c95075c5e0fa4
-+/deepseek-ai-dsh-message-quotes/model-experience/quoted-message-text/what-the-model-sees:
-+  en: 913152fe14c493f6
-+  zh: 3bdf114beaff1e04
-+/deepseek-ai-dsh-message-quotes/model-experience/quoted-message-text/token-effect:
-+  en: af92deb8bf69432b
-+  zh: 2582520fcb9b982e
-+/deepseek-ai-dsh-message-quotes/model-experience/quoted-message-text/kv-cache-effect:
-+  en: 626c54bc58b74f8f
-+  zh: 82a5a8a445734d64
-+/deepseek-ai-dsh-message-quotes/known-limitations-and-deferred-work:
-+  en: 4d2c9783f0268d55
-+  zh: 40d6d48ceed3194c
-+/deepseek-ai-dsh-message-quotes/known-limitations-and-deferred-work/dev-note:
-+  en: e67f633dc6fe7773
-+  zh: 8ec3e73528ddb1a6
-diff --git a/packages/session/message-quotes/README.md b/packages/session/message-quotes/README.md
-new file mode 100644
-index 0000000000..60ecd38894
---- /dev/null
-+++ b/packages/session/message-quotes/README.md
-@@ -0,0 +1,83 @@
-+---
-+description: "Quotation controls and Markdown blockquote presentation."
-+kind: "package-reference"
-+---
-+
-+# @deepseek-ai/dsh-message-quotes
-+
-+English | [中文](README.zh.md)
-+
-+## Summary
-+
-+`dsh-message-quotes` registers quotation controls and transcript rendering on the Client. Messages retain ordinary Markdown text without quote metadata or content indexes.
-+
-+## Table of Contents
-+
-+- [Use this package](#use-this-package)
-+- [Understand the implementation](#understand-the-implementation)
-+- [Further Exploration](#further-exploration)
-+- [Model Experience](#model-experience)
-+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
-+- [Dev Note](#dev-note)
-+
-+-----
-+
-+<a id="use-this-package"></a>
-+## Use this package
-+
-+The Web bundle mounts this plugin. Its Client entry registers the selection action with `ctx.uiConversation.interactions` and renders quotes through UserText rules. Registrations are removed when the plugin unloads. The selection button uses the shared floating-surface stroke and shadow.
-+
-+-----
-+
-+<a id="understand-the-implementation"></a>
-+## Understand the implementation
-+
-+<details>
-+<summary>Implementation internals — click to expand</summary>
-+
-+The shared [Markdown formatter](../../client/ui-primitives/README.md#rendering-agent-output) encodes quoted text for the composer. The plugin owns [quote recognition and decoding](src/client/quote-text.ts). Quote previews render their contents as plain text, including recognized Session labels, with uniform typography and no reference-chip decoration. Selection eligibility, local positioning, and dismissal belong to the conversation interaction service; the quote action extracts its text from the DOM. The composer owns QuoteNode editing and serialization.
-+
-+</details>
-+
-+-----
-+
-+<a id="further-exploration"></a>
-+## Further Exploration
-+
-+- [Session package map](../README.md) — related persistence and projection packages.
-+- [Conversation subsystem](../../../docs/subsystems/conversation.md) — composer and transcript consumers.
-+
-+-----
-+
-+<a id="model-experience"></a>
-+## Model Experience
-+
-+### Quoted message text
-+
-+#### What the model sees
-+
-+The composer sends selected text as ordinary Markdown blockquotes, with one `> ` prefix per line. Session-reference and skill processing applies normally to quoted text.
-+
-+#### Token effect
-+
-+Quote text and its line prefixes contribute ordinary input tokens.
-+
-+#### KV Cache effect
-+
-+The plugin rewrites no history. Consumers append the encoded text as user content after the existing prefix.
-+
-+## Known Limitations and Deferred Work
-+
-+<a id="known-limitations-and-deferred-work"></a>
-+
-+- Recognition covers explicitly marked lines with up to three leading spaces; it does not implement Markdown lazy continuation or fenced-code parsing.
-+
-+<a id="dev-note"></a>
-+### Dev Note
-+
-+<details>
-+<summary>Working context for maintainers — click to expand</summary>
-+
-+None.
-+
-+</details>
-diff --git a/packages/session/message-quotes/README.zh.md b/packages/session/message-quotes/README.zh.md
-new file mode 100644
-index 0000000000..91d95c4165
---- /dev/null
-+++ b/packages/session/message-quotes/README.zh.md
-@@ -0,0 +1,83 @@
-+---
-+description: "提供引用控件与 Markdown blockquote 展示的插件。"
-+kind: "package-reference"
-+---
-+
-+# @deepseek-ai/dsh-message-quotes
-+
-+[English](README.md) | 中文
-+
-+## 概述
-+
-+`dsh-message-quotes` 在 Client 注册引用控件和转录渲染。消息保留普通 Markdown 文本，无需 quote 元数据或 content 索引。
-+
-+## 目录
-+
-+- [使用本包](#use-this-package)
-+- [理解实现](#understand-the-implementation)
-+- [延伸阅读](#further-exploration)
-+- [模型体验](#model-experience)
-+- [已知限制与后续工作](#known-limitations-and-deferred-work)
-+- [开发备注](#dev-note)
-+
-+-----
-+
-+<a id="use-this-package"></a>
-+## 使用本包
-+
-+Web bundle 挂载此插件。Client 入口向 `ctx.uiConversation.interactions` 注册选区操作，并通过 UserText 规则渲染引用。插件卸载时会移除这些注册。选区按钮使用共享浮层描边与阴影。
-+
-+-----
-+
-+<a id="understand-the-implementation"></a>
-+## 理解实现
-+
-+<details>
-+<summary>实现细节 — 点击展开</summary>
-+
-+输入框使用共享的 [Markdown 格式化工具](../../client/ui-primitives/README.zh.md#rendering-agent-output) 编码引用文本；插件负责[引用识别与解码](src/client/quote-text.ts)。Quote 预览将正文及已识别的 Session 标签作为纯文本呈现，统一文字样式，不展示 reference chip 装饰。选区是否可操作、原地定位与关闭由 conversation 交互服务负责；引用操作从 DOM 提取文本。输入框负责 QuoteNode 编辑和序列化。
-+
-+</details>
-+
-+-----
-+
-+<a id="further-exploration"></a>
-+## 延伸阅读
-+
-+- [Session 包索引](../README.zh.md) — 相关持久化和投影包。
-+- [Conversation 子系统](../../../docs/subsystems/conversation.zh.md) — 编辑器和对话呈现消费方。
-+
-+-----
-+
-+<a id="model-experience"></a>
-+## 模型体验
-+
-+### 引用消息文本
-+
-+#### 模型可见内容
-+
-+输入框将选中文本作为普通 Markdown blockquote 发送，每行带一个 `> ` 前缀。Session-reference 与 skill 处理照常作用于引用文本。
-+
-+#### Token 影响
-+
-+引用文本及其行前缀贡献普通输入 token。
-+
-+#### KV Cache 影响
-+
-+该插件不改写历史。消费方将编码文本作为用户内容追加到现有前缀之后。
-+
-+## 已知限制与后续工作
-+
-+<a id="known-limitations-and-deferred-work"></a>
-+
-+- 识别范围为最多带三个前导空格的显式引用行；不实现 Markdown 懒惰续行或代码围栏解析。
-+
-+<a id="dev-note"></a>
-+### 开发备注
-+
-+<details>
-+<summary>维护者工作上下文 — 点击展开</summary>
-+
-+无。
-+
-+</details>
-diff --git a/packages/session/message-quotes/locale/de.json b/packages/session/message-quotes/locale/de.json
-new file mode 100644
-index 0000000000..48aa810c81
---- /dev/null
-+++ b/packages/session/message-quotes/locale/de.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Nachrichtenzitate",
-+    "description": "Ausgewählten Text zitieren und als Markdown-Blockzitat anzeigen."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/en.json b/packages/session/message-quotes/locale/en.json
-new file mode 100644
-index 0000000000..dd73eca27a
---- /dev/null
-+++ b/packages/session/message-quotes/locale/en.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Message quotes",
-+    "description": "Quote selected text and display it as a Markdown block quote."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/es.json b/packages/session/message-quotes/locale/es.json
-new file mode 100644
-index 0000000000..f0b791f4f2
---- /dev/null
-+++ b/packages/session/message-quotes/locale/es.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Citas de mensajes",
-+    "description": "Cita el texto seleccionado y muéstralo como una cita en bloque Markdown."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/fr.json b/packages/session/message-quotes/locale/fr.json
-new file mode 100644
-index 0000000000..64b38b5a5f
---- /dev/null
-+++ b/packages/session/message-quotes/locale/fr.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Citations de messages",
-+    "description": "Citez le texte sélectionné et affichez-le sous forme de citation en bloc Markdown."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/ja.json b/packages/session/message-quotes/locale/ja.json
-new file mode 100644
-index 0000000000..02a0474244
---- /dev/null
-+++ b/packages/session/message-quotes/locale/ja.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "メッセージ引用",
-+    "description": "選択したテキストを引用し、Markdown の引用ブロックとして表示します。"
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/pt.json b/packages/session/message-quotes/locale/pt.json
-new file mode 100644
-index 0000000000..dbc3dcb4d4
---- /dev/null
-+++ b/packages/session/message-quotes/locale/pt.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Citações de mensagens",
-+    "description": "Cite o texto selecionado e exiba-o como uma citação em bloco Markdown."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/ru.json b/packages/session/message-quotes/locale/ru.json
-new file mode 100644
-index 0000000000..2328853e75
---- /dev/null
-+++ b/packages/session/message-quotes/locale/ru.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "Цитаты сообщений",
-+    "description": "Цитируйте выделенный текст и отображайте его как блочную цитату Markdown."
-+  }
-+}
-diff --git a/packages/session/message-quotes/locale/zh.json b/packages/session/message-quotes/locale/zh.json
-new file mode 100644
-index 0000000000..e739f21ccf
---- /dev/null
-+++ b/packages/session/message-quotes/locale/zh.json
-@@ -0,0 +1,6 @@
-+{
-+  "meta": {
-+    "title": "消息引用",
-+    "description": "引用选中的文本，并用 Markdown 引用块展示。"
-+  }
-+}
-diff --git a/packages/session/message-quotes/package.json b/packages/session/message-quotes/package.json
-new file mode 100644
-index 0000000000..b1f5a2d178
---- /dev/null
-+++ b/packages/session/message-quotes/package.json
-@@ -0,0 +1,68 @@
-+{
-+  "name": "@deepseek-ai/dsh-message-quotes",
-+  "description": "Selected-text quotation and Markdown blockquote presentation",
-+  "version": "0.2.2-alpha.2",
-+  "publishConfig": {
-+    "access": "public"
-+  },
-+  "repository": {
-+    "type": "git",
-+    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
-+    "directory": "packages/session/message-quotes"
-+  },
-+  "type": "module",
-+  "main": "lib/index.js",
-+  "types": "lib/types/index.d.ts",
-+  "exports": {
-+    ".": {
-+      "types": "./lib/types/index.d.ts",
-+      "default": "./lib/index.js"
-+    },
-+    "./src/*": "./src/*",
-+    "./locale/*.json": "./locale/*.json",
-+    "./package.json": "./package.json",
-+    "./client": {
-+      "types": "./lib/types/client/index.d.ts",
-+      "default": "./lib/client.js"
-+    }
-+  },
-+  "files": [
-+    "locale/*.json",
-+    "lib/index.js",
-+    "lib/client.js",
-+    "lib/types/**/*.d.ts"
-+  ],
-+  "license": "MIT",
-+  "peerDependencies": {
-+    "@deepseek-ai/cordis": "workspace:~"
-+  },
-+  "devDependencies": {
-+    "@deepseek-ai/cordis": "workspace:~",
-+    "@deepseek-ai/dsh-api-session-controller": "workspace:*",
-+    "@deepseek-ai/dsh-client-locale": "workspace:*",
-+    "@deepseek-ai/dsh-client-ui-chat": "workspace:*",
-+    "@deepseek-ai/dsh-client-ui-conversation": "workspace:*",
-+    "@deepseek-ai/dsh-client-ui-renderer": "workspace:*",
-+    "@deepseek-ai/dsh-client-ui-slots": "workspace:*",
-+    "@deepseek-ai/dsh-client-ui-primitives": "workspace:*",
-+    "react": "^18.2.0",
-+    "@deepseek-ai/dsh-client-test-runtime": "workspace:*",
-+    "@deepseek-ai/dsh-session": "workspace:*"
-+  },
-+  "dsh": {
-+    "client": {
-+      "inject": [
-+        "@deepseek-ai/dsh-api-session-controller",
-+        "@deepseek-ai/dsh-client-locale",
-+        "@deepseek-ai/dsh-client-ui-chat",
-+        "@deepseek-ai/dsh-client-ui-conversation",
-+        "@deepseek-ai/dsh-client-ui-renderer"
-+      ],
-+      "platform": "web"
-+    }
-+  },
-+  "scripts": {
-+    "bundle": "tsdown",
-+    "watch": "tsdown --watch"
-+  }
-+}
-diff --git a/packages/session/message-quotes/src/client/QuoteSelection.module.css b/packages/session/message-quotes/src/client/QuoteSelection.module.css
-new file mode 100644
-index 0000000000..66eda4cfe6
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/QuoteSelection.module.css
-@@ -0,0 +1,22 @@
-+.action {
-+  padding: 5px 10px;
-+  border: none;
-+  border-radius: 999px;
-+  corner-shape: round;
-+  background: var(--dsw-alias-button-floating-fill);
-+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
-+  box-shadow: var(--dsw-elevation-panel);
-+  color: var(--dsw-alias-label-primary);
-+  font: var(--dsw-font-xs-13);
-+  cursor: pointer;
-+}
-+
-+.action:focus-visible {
-+  background: var(--dsw-alias-button-floating-hover);
-+}
-+
-+@media (hover: hover) {
-+  .action:hover {
-+    background: var(--dsw-alias-button-floating-hover);
-+  }
-+}
-diff --git a/packages/session/message-quotes/src/client/QuoteSelection.tsx b/packages/session/message-quotes/src/client/QuoteSelection.tsx
-new file mode 100644
-index 0000000000..431628ac91
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/QuoteSelection.tsx
-@@ -0,0 +1,28 @@
-+/** Quote action rendered through the Chat text-interaction Slot. */
-+import { useEffect } from 'react'
-+import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-+import css from './QuoteSelection.module.css'
-+
-+/**
-+ * Render the action for a selection admitted by the Quote plugin.
-+ * @param props - area-local text interaction and standard Session/composer seats.
-+ * @returns the quote button after a valid selection in a writable conversation.
-+ */
-+export function QuoteSelectionAction({ dismiss, readText, clearSelection, inputActions, useSession, t }:
-+PropsRuntime<'conversation.chat.text-interaction'> & PropsLocale<'messageQuotes'>) {
-+  const enabled = useSession(s => !s.removed && (s.subagent === null
-+    || (s.subagent.address.mode === 'continuable' && s.subagent.parentAvailable === true)))
-+  useEffect(() => {
-+    if (!enabled) dismiss()
-+  }, [enabled, dismiss])
-+  if (!enabled) return null
-+  return <button type="button" className={css.action} aria-label={t('quote.add')}
-+    onPointerDown={(event) => { event.preventDefault() }}
-+    onClick={() => {
-+      const text = readText()
-+      if (text === null) { dismiss(); return }
-+      if (!inputActions.insertQuote(text)) return
-+      clearSelection()
-+      dismiss()
-+    }}>{t('quote.add')}</button>
-+}
-diff --git a/packages/session/message-quotes/src/client/QuotedUserText.tsx b/packages/session/message-quotes/src/client/QuotedUserText.tsx
-new file mode 100644
-index 0000000000..585947d3f6
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/QuotedUserText.tsx
-@@ -0,0 +1,12 @@
-+/** Literal display for text-derived quote nodes. */
-+import { QuotePreview } from '@deepseek-ai/dsh-client-ui-primitives'
-+import type { UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
-+
-+/**
-+ * Display decoded quote text without further interpretation.
-+ * @param props - the quote node produced by the registered blockquote matcher.
-+ * @returns the shared literal excerpt and clipped full-text popover.
-+ */
-+export function QuotedUserText({ node }: UserTextNodeProps<'quote'>) {
-+  return <QuotePreview text={node.data.text} />
-+}
-diff --git a/packages/session/message-quotes/src/client/index.ts b/packages/session/message-quotes/src/client/index.ts
-new file mode 100644
-index 0000000000..09e352267e
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/index.ts
-@@ -0,0 +1,53 @@
-+/** Quote selection actions and literal UserText excerpts registered by the browser plugin. */
-+import type { Context } from '@deepseek-ai/cordis'
-+import type {} from '@deepseek-ai/dsh-api-session-controller/client'
-+import type {} from '@deepseek-ai/dsh-client-locale/client'
-+import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
-+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
-+import { QuoteSelectionAction } from './QuoteSelection.tsx'
-+import { QuotedUserText } from './QuotedUserText.tsx'
-+import { quoteRule } from './quote-rule.ts'
-+import { en, NS, zh, type MessageQuotesKey } from './locales.ts'
-+
-+export type {} from './quote-rule.ts'
-+
-+declare module '@deepseek-ai/dsh-client-ui-slots' {
-+  interface LocaleNamespaceMap {
-+    /** Quote selection action copy. */
-+    messageQuotes: MessageQuotesKey
-+  }
-+}
-+
-+/** Browser plugin name. */
-+export const name = 'message-quotes'
-+
-+/** Services needed to admit selections and register Quote presentation. */
-+export const inject = ['slots', 'locale', 'sessions', 'uiConversation']
-+
-+/**
-+ * Register Quote admission, its action surface, and literal UserText rendering.
-+ * @param ctx - Client root context owning every Quote contribution.
-+ */
-+export function apply(ctx: Context): void {
-+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'message-quotes: dictionaries')
-+  ctx.effect(() => ctx.uiConversation.userText.register(quoteRule), 'message-quotes: UserText rule')
-+  ctx.effect(() => ctx.uiConversation.interactions.register({
-+    id: 'quote',
-+    onInteraction(request) {
-+      if (request.trigger !== 'selection' || request.readText() === null) return
-+      const binding = ctx.sessions.binding(request.sessionId)
-+      if (binding === undefined) return
-+      const session = binding.session.getSnapshot()
-+      if (session.removed || (session.subagent !== null
-+        && (session.subagent.address.mode !== 'continuable' || session.subagent.parentAvailable !== true))) return
-+      request.open()
-+    },
-+  }), 'message-quotes: selection interaction')
-+  ctx.slots.inject('conversation.chat.text-interaction', () => ctx.slots.register({
-+    name: 'conversation.chat.text-interaction', key: 'quote', locale: NS,
-+  }, QuoteSelectionAction))
-+  ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
-+    name: 'conversation.user.text.node', key: 'quote', priority: 100,
-+  }, QuotedUserText))
-+}
-diff --git a/packages/session/message-quotes/src/client/locales.ts b/packages/session/message-quotes/src/client/locales.ts
-new file mode 100644
-index 0000000000..4d704e803e
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/locales.ts
-@@ -0,0 +1,47 @@
-+/** Copy owned by the Quote interaction plugin. */
-+
-+/** Quote plugin dictionary namespace. */
-+export const NS = 'messageQuotes'
-+
-+/** Simplified Chinese dictionary and key source. */
-+export const zh = {
-+  'quote.add': '引用文本',
-+}
-+
-+/** Supported Quote interaction copy keys. */
-+export type MessageQuotesKey = keyof typeof zh
-+
-+/** English dictionary. */
-+export const en: Record<MessageQuotesKey, string> = {
-+  'quote.add': 'Quote text',
-+}
-+
-+/** Japanese dictionary. */
-+export const ja = {
-+  'quote.add': 'テキストを引用',
-+} satisfies Record<MessageQuotesKey, string>
-+
-+/** Spanish dictionary, checked against the English keys. */
-+export const es = {
-+  'quote.add': 'Texto de cotización',
-+} satisfies Record<keyof typeof en, string>
-+
-+/** French dictionary, checked against the English keys. */
-+export const fr = {
-+  'quote.add': 'Texte de citation',
-+} satisfies Record<keyof typeof en, string>
-+
-+/** German dictionary, checked against the English keys. */
-+export const de = {
-+  'quote.add': 'Zitattext',
-+} satisfies Record<keyof typeof en, string>
-+
-+/** Russian dictionary, checked against the English keys. */
-+export const ru = {
-+  'quote.add': 'Текст цитаты',
-+} satisfies Record<keyof typeof en, string>
-+
-+/** Portuguese dictionary, checked against the English keys. */
-+export const pt = {
-+  'quote.add': 'Citação de texto',
-+} satisfies Record<keyof typeof en, string>
-diff --git a/packages/session/message-quotes/src/client/quote-rule.ts b/packages/session/message-quotes/src/client/quote-rule.ts
-new file mode 100644
-index 0000000000..9a03cd9a5d
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/quote-rule.ts
-@@ -0,0 +1,29 @@
-+/** Markdown blockquotes produce atomic quote nodes and inline separator replacements. */
-+import { messageQuoteRanges, quoteTextOf } from './quote-text.ts'
-+import type { UserTextRule } from '@deepseek-ai/dsh-client-ui-conversation/client'
-+
-+declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
-+  interface UserTextDataMap {
-+    quote: { readonly text: string }
-+  }
-+}
-+
-+/** Recognize blockquote lines and display adjacent paragraph separators as inline spaces. */
-+export const quoteRule: UserTextRule<'quote'> = {
-+  id: 'quote',
-+  order: -10,
-+  match(text, from) {
-+    for (const range of messageQuoteRanges(text)) {
-+      for (const start of [range.start - 2, range.start, range.end]) {
-+        if (start < from) continue
-+        if (start === range.start) {
-+          return { id: 'quote', start, end: range.end, data: { text: quoteTextOf(text.slice(start, range.end)) } }
++  const existingSearchPaths = (anchor: string): string[] => {
++    let paths = searchPathsCache.get(anchor)
++    if (paths === undefined) {
++      const raw = createRequire(anchor).resolve.paths('_') ?? []
++      paths = []
++      for (const searchPath of raw) {
++        let present = existingDirCache.get(searchPath)
++        if (present === undefined) {
++          present = existsSync(searchPath)
++          existingDirCache.set(searchPath, present)
 +        }
-+        if (text.slice(start, start + 2) === '\n\n') {
-+          return { id: 'text', start, end: start + 2, data: { text: '\n\n', display: ' ' } }
++        if (present) paths.push(searchPath)
++      }
++      searchPathsCache.set(anchor, paths)
++    }
++    return paths
++  }
++  for (let index = 0; index < queue.length; index += 1) {
++    const next = queue[index]!
++    const searchPaths = existingSearchPaths(next.anchor)
+     // Peer dependencies participate: Service Definition packages (dsh-subprocess,
+     // dsh-compaction, ...) are peers of their implementations, never plain
+     // dependencies, yet out-of-tree plugins import them directly.
+     /* v8 ignore next -- a real app manifest always declares dependencies */
+     for (const dep of profileDependencyNames(next.manifest)) {
+       if (links.has(dep)) continue
+-      const dir = packageDirFromAnchor(next.anchor, dep)
++      let dir: string | undefined
++      for (const searchPath of searchPaths) {
++        const candidate = join(searchPath, dep)
++        if (existsSync(join(candidate, 'package.json'))) {
++          dir = candidate
++          break
 +        }
 +      }
+       // A declared-but-uninstalled dependency cannot be a loader-visible
+       // plugin; skip it rather than fail the whole boot.
+       if (dir === undefined) continue
+-      const manifestPath = join(realModuleDirectory(dir), 'package.json')
++      const manifestPath = join(cachedRealDir(dir), 'package.json')
+       let manifest: ProfileManifest
+       try {
+         manifest = skippedBundles.has(dep) ? readProfileManifest('dsh', dir) : readPackageManifest(manifestPath)
+diff --git a/packages/fs/fs-local/src/fsio.ts b/packages/fs/fs-local/src/fsio.ts
+index d2053176..25c6d0d0 100644
+--- a/packages/fs/fs-local/src/fsio.ts
++++ b/packages/fs/fs-local/src/fsio.ts
+@@ -114,6 +114,9 @@ async function statRegularFile(target: LocalTarget, signal?: AbortSignal): Promi
+  * @param signal - aborts the read (`FS_ABORTED`).
+  * @returns the window's bytes, at most `length` long.
+  */
++const READ_STREAM_HIGH_WATER_MARK = 256 * 1024
++const TEXT_NUL_SAMPLE_BYTES = 8192
++
+ export async function readByteWindow(
+   target: LocalTarget,
+   range: { offset: number; length: number },
+@@ -124,6 +127,7 @@ export async function readByteWindow(
+   const stream = createReadStream(target.targetKey, {
+     start: range.offset,
+     end: range.offset + range.length - 1,
++    highWaterMark: Math.min(range.length, READ_STREAM_HIGH_WATER_MARK),
+     ...signal ? { signal } : {},
+   })
+   const chunks: Buffer[] = []
+@@ -144,7 +148,7 @@ export async function readByteWindow(
+ 
+ /**
+  * Stream a whole regular UTF-8 text file as decoded text chunks: the text rules of a whole-file read (regular-file
+- * check, NUL rejection in the leading sample, UTF-8 validation) applied across chunks by the shared text operation,
++ * check, NUL rejection in the leading sample, UTF-8 validation) applied across chunks,
+  * never holding the whole file.
+  * @param target - the resolved file to stream.
+  * @param signal - aborts the stream, including between chunks (`FS_ABORTED`).
+@@ -152,20 +156,32 @@ export async function readByteWindow(
+  */
+ export async function* streamWholeText(target: LocalTarget, signal?: AbortSignal): AsyncIterable<string> {
+   await statRegularFile(target, signal)
+-  const stream = createReadStream(target.targetKey, signal ? { signal } : {})
+-  // The chunking stays local; the sample and UTF-8 rules are the shared per-step text operation.
+-  let tail: Uint8Array = new Uint8Array(0)
++  const stream = createReadStream(target.targetKey, {
++    highWaterMark: READ_STREAM_HIGH_WATER_MARK,
++    ...signal ? { signal } : {},
++  })
++  const decoder = new TextDecoder('utf-8', { fatal: true })
+   let offset = 0
+   try {
+     for await (const chunk of stream as AsyncIterable<Buffer>) {
+-      const step = await localFileOperation({ op: 'text', bytes: chunk, tail, offset, final: false, display: target.displayPath })
+-      tail = step.tail
++      if (offset < TEXT_NUL_SAMPLE_BYTES) {
++        const sample = chunk.subarray(0, TEXT_NUL_SAMPLE_BYTES - offset)
++        if (sample.includes(0)) throw new FsError(`cannot read "${target.displayPath}": binary file`, 'FS_NOT_TEXT')
++      }
+       offset += chunk.length
+-      yield step.text
++      try {
++        yield decoder.decode(chunk, { stream: true })
++      } catch (invalid) {
++        throw new FsError(`cannot read "${target.displayPath}": invalid UTF-8 text`, 'FS_NOT_TEXT', { cause: invalid })
++      }
 +    }
-+    return undefined
-+  },
-+}
-diff --git a/packages/session/message-quotes/src/client/quote-text.ts b/packages/session/message-quotes/src/client/quote-text.ts
-new file mode 100644
-index 0000000000..ac9768e9b9
---- /dev/null
-+++ b/packages/session/message-quotes/src/client/quote-text.ts
-@@ -0,0 +1,29 @@
-+/** Explicit blockquote recognition and decoding for quote presentation. */
-+
-+/**
-+ * Remove one blockquote marker from each explicitly quoted line.
-+ * @param text - consecutive blockquote lines, with up to three leading spaces.
-+ * @returns excerpt text with original line endings normalized.
-+ */
-+export function quoteTextOf(text: string): string {
-+  return text.replace(/\r\n?/gu, '\n').replace(/^ {0,3}>[ \t]?/gmu, '')
-+}
-+
-+/** One blockquote span in original UTF-16 text, excluding its trailing line break. */
-+export interface MessageQuoteRange {
-+  readonly start: number
-+  readonly end: number
-+}
-+
-+/**
-+ * Recognize consecutive explicitly marked Markdown blockquote lines.
-+ * @param text - complete original message text.
-+ * @returns ordered nonblank quote spans; inline greater-than signs remain ordinary text.
-+ */
-+export function messageQuoteRanges(text: string): readonly MessageQuoteRange[] {
-+  const ranges: MessageQuoteRange[] = []
-+  for (const match of text.matchAll(/^ {0,3}>[^\r\n]*(?:\r?\n {0,3}>[^\r\n]*)*/gmu)) {
-+    if (quoteTextOf(match[0]).trim() !== '') ranges.push({ start: match.index, end: match.index + match[0].length })
-+  }
-+  return ranges
-+}
-diff --git a/packages/session/message-quotes/src/css-modules.d.ts b/packages/session/message-quotes/src/css-modules.d.ts
-new file mode 100644
-index 0000000000..bc5e482353
---- /dev/null
-+++ b/packages/session/message-quotes/src/css-modules.d.ts
-@@ -0,0 +1,6 @@
-+declare module '*.module.css' {
-+  const classes: Record<string, string>
-+  export default classes
-+}
-+
-+declare module '*.css'
-diff --git a/packages/session/message-quotes/src/index.ts b/packages/session/message-quotes/src/index.ts
-new file mode 100644
-index 0000000000..c6974f8db0
---- /dev/null
-+++ b/packages/session/message-quotes/src/index.ts
-@@ -0,0 +1,4 @@
-+/** Host entry for the browser quotation plugin. */
-+
-+/** Register the browser entry through the plugin manifest. */
-+export function apply(): void {}
-diff --git a/packages/session/message-quotes/tsconfig.json b/packages/session/message-quotes/tsconfig.json
-new file mode 100644
-index 0000000000..51efa33543
---- /dev/null
-+++ b/packages/session/message-quotes/tsconfig.json
-@@ -0,0 +1,36 @@
-+{
-+  "extends": "../../../tsconfig.base.client.json",
-+  "compilerOptions": {
-+    "rootDir": "src",
-+    "outDir": "lib/types"
-+  },
-+  "include": [
-+    "src"
-+  ],
-+  "references": [
-+    {
-+      "path": "../../../vendor/cordis"
-+    },
-+    {
-+      "path": "../../api/session-controller/tsconfig.client.json"
-+    },
-+    {
-+      "path": "../../client/locale/tsconfig.client.json"
-+    },
-+    {
-+      "path": "../../client/ui-chat/tsconfig.client.json"
-+    },
-+    {
-+      "path": "../../client/ui-conversation/tsconfig.client.json"
-+    },
-+    {
-+      "path": "../../client/ui-renderer"
-+    },
-+    {
-+      "path": "../../client/ui-slots"
-+    },
-+    {
-+      "path": "../../client/ui-primitives"
-+    }
-+  ]
-+}
-diff --git a/packages/session/message-quotes/tsdown.config.ts b/packages/session/message-quotes/tsdown.config.ts
-new file mode 100644
-index 0000000000..71d5bd77f8
---- /dev/null
-+++ b/packages/session/message-quotes/tsdown.config.ts
-@@ -0,0 +1,3 @@
-+import { clientBundle } from '../../client/tsdown.client.ts'
-+
-+export default clientBundle(import.meta.dirname, ['lib/types/index.js'])
-diff --git a/tsconfig.client.json b/tsconfig.client.json
-index e8bb0d4408..66e5506a75 100644
---- a/tsconfig.client.json
-+++ b/tsconfig.client.json
-@@ -138,6 +138,7 @@
-     { "path": "./packages/client/ui-user-questions" },
-     { "path": "./packages/client/ui-trajectory" },
-     { "path": "./packages/session-query/session-log-export/tsconfig.client.json" },
-+    { "path": "./packages/session/message-quotes" },
-     { "path": "./packages/client/ui-open-in-app" },
-     { "path": "./packages/client/ui-theme/tsconfig.client.json" },
-     { "path": "./packages/client/ui-settings/tsconfig.client.json" },
-DSH_EOF_13
-cat > "$TMP/patches/MANIFEST.txt" <<'DSH_EOF_14'
-base_tag=dsh-v0.2.2-rc.2
-base_commit=ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c
-generated=2026-11-13T00:43:50+08:00
-repo=/data/data/com.termux/files/usr/tmp/wt-022
-
-ef938df51403e3a73a4c38e20c5e234905edcb362b6f1ab9c1ed09c139687d9a  01-plugin-manager-hang.patch  3 files
-de2306ddb8907ca51f942053bc3a9e9e6a1eb82a5a15b5a5796a5d41ced021b6  02-telemetry-rows.patch  4 files
-ca49992f618ea6b6959a3262edc78bdbae6be3102e41d79f65aef26fb13e5d77  03-termux-fs.patch  5 files
-e2fb1591095a10ba5bc268437e2906ff10f05daf293d0b8971625ccc456a686d  04-session-jsonl.patch  2 files
-c40e45997cfe800a9718bf1dcea4988fe9829da9af1b0d4da4d843286541fa61  05-native-android.patch  4 files
-097d56a9b03d3955c9c88f5d2ea777fe95186c83407ab9a975936d27bc0afd15  06-perf-misc.patch  4 files
-a22918eeb64fd8eb8724863e2e2e060d5aa4fd8f859ac05ed1e7597df43fc2cf  07-sharp-wasm32.patch  1 files
-5d86e07ec836aca86efdb5c1c64280d4bf50ab16cca34f718c3dc3382c0f3581  08-lockfile.patch  1 files
-c6e46f1805dba2e53ccd647f053132096f36e713b10bf9767b86178ac4874af1  09-web-worker-context.patch  1 files
-f1cc46d4ef32946e49ab1d6c321bf31efa9630213167764af73913217e955d53  10-config-editor-composition.patch  2 files
-c7a4cda994e24b43becd9eaaacd51010e19883aa71c93f5528abd8b5b4e51db1  11-message-quotes.patch  44 files
-DSH_EOF_14
-cat > "$TMP/patches/addon/node-addon-require-builtin.patch" <<'DSH_EOF_15'
-diff --git a/packages/native/src/runtime_context/platform.cc b/packages/native/src/runtime_context/platform.cc
-index c743705..40aaecc 100644
---- a/packages/native/src/runtime_context/platform.cc
-+++ b/packages/native/src/runtime_context/platform.cc
-@@ -28,7 +28,7 @@ Result<CurrentContextRead> ReadCurrentV8Context(
-   return ReadDarwinArm64CurrentV8Context(isolate, symbols);
- #elif defined(__APPLE__) && defined(__x86_64__)
-   return ReadDarwinX64CurrentV8Context(isolate, symbols);
--#elif defined(__linux__) && defined(__GLIBC__) && defined(__aarch64__)
-+#elif defined(__linux__) && (defined(__GLIBC__) || defined(__ANDROID__)) && defined(__aarch64__)
-   return ReadLinuxGlibcArm64CurrentV8Context(isolate, symbols);
- #elif defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
-   return ReadLinuxGlibcX64CurrentV8Context(isolate, symbols);
-diff --git a/packages/native/src/runtime_probe/platform.cc b/packages/native/src/runtime_probe/platform.cc
-index ee020e6..a9cb436 100644
---- a/packages/native/src/runtime_probe/platform.cc
-+++ b/packages/native/src/runtime_probe/platform.cc
-@@ -8,7 +8,7 @@ Result<GetterPattern> ParseBuiltinModuleRequireGetterOffset(void* getter) {
-   return ParseDarwinArm64BuiltinModuleRequireGetterOffset(getter);
- #elif defined(__APPLE__) && defined(__x86_64__)
-   return ParseDarwinX64BuiltinModuleRequireGetterOffset(getter);
--#elif defined(__linux__) && defined(__GLIBC__) && defined(__aarch64__)
-+#elif defined(__linux__) && (defined(__GLIBC__) || defined(__ANDROID__)) && defined(__aarch64__)
-   return ParseLinuxGlibcArm64BuiltinModuleRequireGetterOffset(getter);
- #elif defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
-   return ParseLinuxGlibcX64BuiltinModuleRequireGetterOffset(getter);
++    try {
++      yield decoder.decode()
++    } catch (invalid) {
++      throw new FsError(`cannot read "${target.displayPath}": invalid UTF-8 text`, 'FS_NOT_TEXT', { cause: invalid })
+     }
+-    // A character split across the end of the file is incomplete text, which this final step rejects.
+-    yield (await localFileOperation({ op: 'text', bytes: new Uint8Array(0), tail, offset, final: true, display: target.displayPath })).text
+   } catch (error: unknown) {
++    if (error instanceof FsError) throw error
+     /* v8 ignore next -- a mid-stream abort needs cancellation racing an active read; pre-abort is caught by throwIfAborted. */
+     if (isAbortError(error)) throw new FsError('read aborted', 'FS_ABORTED')
+     /* v8 ignore next -- needs a permission fault after a successful stat; Windows chmod cannot deny reads, POSIX covers it. */
 diff --git a/scripts/build.ts b/scripts/build.ts
-index bbf7c47..56a9f69 100644
+index 908135be..4e32fafc 100644
 --- a/scripts/build.ts
 +++ b/scripts/build.ts
-@@ -183,6 +183,7 @@ function linuxLibc(): 'glibc' | 'musl' | undefined {
- 
- function runtimeSuffix(): string {
-   if (process.platform === 'darwin') return `darwin-${process.arch}`;
-+  if (process.platform === 'android') return `android-${process.arch}`;
-   if (process.platform === 'linux') {
-     const libc = linuxLibc() === 'glibc' ? 'gnu' : 'musl';
-     return `linux-${process.arch}-${libc}`;
-@@ -247,7 +248,7 @@ function compileArgs(includeDir: string): string[] {
+@@ -182,7 +182,8 @@ export function buildGates(
+   if (scope === 'complete' || scope === 'artifacts') {
+     gates.push(pnpmGate('native', 'native addon', ['run', 'build:native-system'], [], env))
+     if (animator) gates.push(pnpmGate('animator', 'Computer Use animator', ['--dir', ANIMATOR_PACKAGE, 'run', 'build:native'], [], env))
+-    for (const step of libraryBuildSteps(root, compiler, 'all')) {
++    const compilationMode = process.env.DSH_BUILD_NO_CHECK === '1' ? 'benchmark-emit' : 'checked'
++    for (const step of libraryBuildSteps(root, compiler, 'all', compilationMode)) {
+       gates.push(libraryGate(step, step.id === 'host-src' ? ['native', ...step.needs] : step.needs, env))
+     }
+     gates.push(pnpmGate('web', 'Web build', ['run', 'build:web'], ['client-bundle'], env))
+diff --git a/scripts/compile-referenced-projects.ts b/scripts/compile-referenced-projects.ts
+index 2cf2b4f9..6002d78e 100644
+--- a/scripts/compile-referenced-projects.ts
++++ b/scripts/compile-referenced-projects.ts
+@@ -186,10 +186,11 @@ export function libraryBuildSteps(
+     pnpmStep('host-bundle', 'Host bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'], ['host-src']),
+   ]
+   if (faces === 'host') return host
++  const skipDesktop = process.env.DSH_SKIP_DESKTOP === '1'
+   return [
+     ...host,
+-    pnpmStep('desktop-bundle', 'Desktop bundle', ['--filter', '@deepseek-ai/dsh-desktop', 'run', 'bundle'], ['host-bundle']),
+-    compilerStep(root, compiler, 'client', mode, ['desktop-bundle']),
++    ...skipDesktop ? [] : [pnpmStep('desktop-bundle', 'Desktop bundle', ['--filter', '@deepseek-ai/dsh-desktop', 'run', 'bundle'], ['host-bundle'])],
++    compilerStep(root, compiler, 'client', mode, [skipDesktop ? 'host-bundle' : 'desktop-bundle']),
+     pnpmStep('client-bundle', 'Client bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'client'], ['client-src']),
+   ]
+ }
+diff --git a/tsdown.config.ts b/tsdown.config.ts
+index f6f1b9e4..9f0b0fbe 100644
+--- a/tsdown.config.ts
++++ b/tsdown.config.ts
+@@ -21,8 +21,9 @@ function isBuildFaceClient(value: unknown): boolean {
+ export default defineConfig(({ env }) => {
+   const client = isBuildFaceClient(env?.DSH_BUILD_FACE)
+   const packages = workspacePackageGlobs(globSync(['vendor/*/package.json', 'vendor/im/*/package.json', 'packages/*/*/package.json'], { cwd: import.meta.dirname }))
++  const skipDesktop = process.env.DSH_SKIP_DESKTOP === '1'
+   return {
+-    workspace: [...packages, 'apps/cli', ...client ? [] : ['apps/desktop-host']],
++    workspace: [...packages, 'apps/cli', ...client || skipDesktop ? [] : ['apps/desktop-host']],
+     entry: client ? '' : ['lib/types/{index,startup}.js'],
+     outDir: 'lib',
+     format: ['esm'],
+DSH_EOF_17
+cat > "$TMP/patches/MANIFEST.txt" <<'DSH_EOF_18'
+base_tag=dsh-v0.3.0-rc.2
+base_commit=3c8592f5417a5cb74e52832ac656260f3a3b58ee
+generated=2026-12-15T13:00:08+00:00
+repo=/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ca679672-32eb-40f2-91d7-a09e4b752ac0/scratch/dsh
+
+91f18c45436ea4c731132995a3bee2078161fbe714af3bdae53aba1cbe5a7e4d  01-plugin-manager-hang.patch  3 files
+88a6a645e461b570ed8113d0ef8aa5527d73d8c3443daf28074c59691649cfe2  02-telemetry-rows.patch  4 files
+22be0f7d9d269aea6332e45e83898ba82cf1e87a21b13c708b4e781dbad7b9ac  03-termux-fs.patch  6 files
+dac031060357a1ae13aaed4693a6b03dddd5ca615dc4ec536dc2c68f6195f722  04-session-jsonl.patch  5 files
+fa4c462453240910dc6b918a0356732269c287d9eacb291670f0b834b94b39f7  05-native-android.patch  4 files
+d8ddd478dba0ebdf3bdb027c25ae5adc19eb318ddb2386b6dc1d9412100ed549  06-perf-misc.patch  5 files
+e6c71c678f31d210528bbc0c6db74dafb684473a2f1b7f863d6feb5afdc1fff1  07-sharp-wasm32.patch  1 files
+6388142da988024e8ffd363aea505d7c8d1c1c3ad4e8c8d73c1e63aeed0fbb79  08-lockfile.patch  1 files
+3c63602bd36746032f6fb2c216916565e728f2ddb97acaeff1d8056c9d483071  09-web-worker-context.patch  1 files
+b773cd5088f8244788a4f88492a247f15efe5025e154600ba6586d12a394f206  10-config-editor-composition.patch  2 files
+1d8da7202b318d4ed1547a503c977f557e0b4aa02c3cc459b99d2fd807a92c4a  12-mobile-startup-io-perf.patch  7 files
+DSH_EOF_18
+cat > "$TMP/patches/addon/node-addon-require-builtin.patch" <<'DSH_EOF_19'
+diff --git a/scripts/build.ts b/scripts/build.ts
+index e2f2a65..9f88e1d 100644
+--- a/scripts/build.ts
++++ b/scripts/build.ts
+@@ -248,8 +248,8 @@ function compileArgs(includeDir: string): string[] {
    if (process.platform === 'darwin') {
      return ['-bundle', '-undefined', 'dynamic_lookup', ...args];
    }
 -  if (process.platform === 'linux') {
+-    return ['-shared', '-fPIC', '-pthread', ...args];
 +  if (process.platform === 'linux' || process.platform === 'android') {
-     return ['-shared', '-fPIC', '-pthread', ...args];
++    return ['-shared', '-fPIC', '-pthread', '-O2', ...args];
    }
    throw new Error(`unsupported platform for direct build: ${process.platform}`);
-DSH_EOF_15
-cat > "$TMP/env/billion-context-warm0.mjs" <<'DSH_EOF_16'
+ }
+DSH_EOF_19
+cat > "$TMP/env/billion-context-warm0.mjs" <<'DSH_EOF_20'
 #!/usr/bin/env node
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -3793,9 +2838,9 @@ if (cfg.sessions.warmMaxBytes === 0) {
 cfg.sessions.warmMaxBytes = 0
 writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`)
 console.log('已写入:', file, '→ sessions.warmMaxBytes = 0')
-DSH_EOF_16
-cat > "$TMP/env/dsh-shim.sh" <<'DSH_EOF_17'
-#!/bin/bash
+DSH_EOF_20
+cat > "$TMP/env/dsh-shim.sh" <<'DSH_EOF_21'
+#!/data/data/com.termux/files/usr/bin/sh
 if [ -z "${DSH_HOME:-}" ]; then
   _dsh_shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
   for _dsh_rel in "$_dsh_shim_dir/.dsh" "$_dsh_shim_dir/../.dsh" "$_dsh_shim_dir/../../.dsh"; do
@@ -3805,19 +2850,26 @@ if [ -z "${DSH_HOME:-}" ]; then
 fi
 
 export PATH="$HOME/.local/bin:$PATH"
-export NODE_OPTIONS="--max-old-space-size=4096"
-export NODE_COMPILE_CACHE="$HOME/.cache/dsh-compile"
+case " ${NODE_OPTIONS:-} " in
+  *" --max-old-space-size="*) ;;
+  *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096" ;;
+esac
+export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/dsh-compile}"
 export DSH_TELEMETRY_DISABLED="${DSH_TELEMETRY_DISABLED-1}"
+export NARB_BACKEND="${NARB_BACKEND-napi}"
+export NARB_DISABLE_NATIVE_CACHE="${NARB_DISABLE_NATIVE_CACHE-1}"
+export NARB_DISABLE_OPTIONAL_PACKAGE="${NARB_DISABLE_OPTIONAL_PACKAGE-1}"
+export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE-8}"
 
 PROJECT_DIR="${DSH_PROJECT_DIR:-$HOME/deepseek-harness}"
-
-cd "$PROJECT_DIR" || { echo "dsh: 项目目录不存在: $PROJECT_DIR" >&2; exit 1; }
+[ -d "$PROJECT_DIR" ] || { echo "dsh: 项目目录不存在: $PROJECT_DIR" >&2; exit 1; }
 
 if [ "${DSH_USE_SOURCE:-0}" != "1" ] && [ -f "$PROJECT_DIR/apps/cli/lib/bin.js" ]; then
   exec node "$PROJECT_DIR/apps/cli/lib/bin.js" "$@"
 fi
+cd "$PROJECT_DIR" || exit 1
 exec ./node_modules/.bin/tsx apps/cli/src/bin.ts "$@"
-DSH_EOF_17
+DSH_EOF_21
 
 chmod +x "$TMP/scripts/"*.sh 2>/dev/null || true
 set +e

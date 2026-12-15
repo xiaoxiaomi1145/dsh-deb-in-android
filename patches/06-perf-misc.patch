@@ -1,5 +1,5 @@
 diff --git a/packages/attachment/attachment-local/src/store.ts b/packages/attachment/attachment-local/src/store.ts
-index 88ab2c9d27..3b3cd0097b 100644
+index 5e935f6b..ec3d5417 100644
 --- a/packages/attachment/attachment-local/src/store.ts
 +++ b/packages/attachment/attachment-local/src/store.ts
 @@ -2,7 +2,7 @@
@@ -9,11 +9,13 @@ index 88ab2c9d27..3b3cd0097b 100644
 -import { chmod, link, mkdir, open, readFile, unlink } from 'node:fs/promises'
 +import { chmod, copyFile, link, mkdir, open, readFile, unlink } from 'node:fs/promises'
  import { dirname, join, parse, resolve } from 'node:path'
- import {
-   AttachmentError,
-@@ -133,7 +133,20 @@ async function syncDirectory(path: string): Promise<void> {
+ import { AttachmentError } from '@deepseek-ai/dsh-attachment'
+ import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+@@ -131,8 +131,22 @@ export async function prepareImageFile(
+ async function syncDirectory(path: string): Promise<void> {
    /* v8 ignore next -- Windows cannot open directory handles; NTFS metadata journaling owns entry durability there. */
    if (process.platform === 'win32') return
++  if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
    /* v8 ignore start -- Windows cannot exercise directory fsync; POSIX behavior tests enforce this peer. */
 -  const handle = await open(path, constants.O_RDONLY)
 +  let handle
@@ -33,7 +35,7 @@ index 88ab2c9d27..3b3cd0097b 100644
    try {
      await handle.sync()
    } finally {
-@@ -142,6 +155,29 @@ async function syncDirectory(path: string): Promise<void> {
+@@ -141,6 +155,31 @@ async function syncDirectory(path: string): Promise<void> {
    /* v8 ignore stop */
  }
  
@@ -51,11 +53,13 @@ index 88ab2c9d27..3b3cd0097b 100644
 + * @throws the original link error when copying is refused for an unrelated reason.
 + */
 +async function linkOrCopyExclusive(source: string, target: string): Promise<void> {
-+  try {
-+    await link(source, target)
-+    return
-+  } catch (error) {
-+    if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) throw error
++  if (process.platform !== 'android') {
++    try {
++      await link(source, target)
++      return
++    } catch (error) {
++      if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) throw error
++    }
 +  }
 +  await copyFile(source, target, constants.COPYFILE_EXCL)
 +}
@@ -63,7 +67,7 @@ index 88ab2c9d27..3b3cd0097b 100644
  /**
   * Create one private directory tree and persist every ancestor entry up to a
   * caller-vouched durable boundary. The walk deliberately ignores what mkdir
-@@ -280,7 +316,7 @@ export async function publishImmutableAlias(
+@@ -279,7 +318,7 @@ export async function publishImmutableAlias(
      const boundary = await ensureDurableHome(dirname(dirname(resolve(root))))
      await ensureDurableDirectory(parent, boundary)
      try {
@@ -72,7 +76,7 @@ index 88ab2c9d27..3b3cd0097b 100644
      } catch (error) {
        /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-@@ -356,7 +392,7 @@ async function publishStagedObject(
+@@ -355,7 +394,7 @@ async function publishStagedObject(
    try {
      await ensureDurableDirectory(parent, staged.boundary)
      try {
@@ -82,7 +86,7 @@ index 88ab2c9d27..3b3cd0097b 100644
        /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
 diff --git a/packages/attachment/attachment-local/tests/file-store.spec.ts b/packages/attachment/attachment-local/tests/file-store.spec.ts
-index dde6ec2d06..27c08650b1 100644
+index e1861469..0cdce7bf 100644
 --- a/packages/attachment/attachment-local/tests/file-store.spec.ts
 +++ b/packages/attachment/attachment-local/tests/file-store.spec.ts
 @@ -1,5 +1,5 @@
@@ -92,7 +96,7 @@ index dde6ec2d06..27c08650b1 100644
  import { tmpdir } from 'node:os'
  import { join } from 'node:path'
  import { mkdtemp, rm } from 'node:fs/promises'
-@@ -35,6 +35,30 @@ async function readStream(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array
+@@ -36,6 +36,30 @@ async function readStream(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array
    return new Uint8Array(Buffer.concat(chunks))
  }
  
@@ -123,7 +127,7 @@ index dde6ec2d06..27c08650b1 100644
  describe('fileLeafName', () => {
    it('keeps ordinary names and strips client paths of both separator styles', () => {
      expect(fileLeafName('notes.pdf')).toBe('notes.pdf')
-@@ -112,10 +136,21 @@ describe('saveFileVerbatim', () => {
+@@ -113,10 +137,21 @@ describe('saveFileVerbatim', () => {
      expect(again).toEqual(first)
      const renamed = await saveFileVerbatim(root, { data, name: 'b.txt' })
      expect(renamed.attachmentId).toBe(first.attachmentId)
@@ -148,10 +152,10 @@ index dde6ec2d06..27c08650b1 100644
  
    it('refuses a stored object whose bytes no longer match the digest', async () => {
 diff --git a/packages/core/agent-loop/src/assistant-stream.ts b/packages/core/agent-loop/src/assistant-stream.ts
-index 8cbcc9e3c2..08cc5af91e 100644
+index 18f5164d..a61cb42b 100644
 --- a/packages/core/agent-loop/src/assistant-stream.ts
 +++ b/packages/core/agent-loop/src/assistant-stream.ts
-@@ -14,6 +14,28 @@ import {
+@@ -15,6 +15,28 @@ import {
  import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
  import type { SessionEventMap, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
  
@@ -180,7 +184,7 @@ index 8cbcc9e3c2..08cc5af91e 100644
  /** Folds one model attempt into one compact stream plus ordered transient frames. */
  export class AssistantStreamAttempt {
    private readonly accumulator = new AssistantStreamAccumulator()
-@@ -115,12 +137,12 @@ export class AssistantStreamAttempt {
+@@ -116,12 +138,12 @@ export class AssistantStreamAttempt {
  
    /** Canonical completed-message blocks from the same chunks. */
    blocks(): ContentBlock[] {
@@ -195,8 +199,39 @@ index 8cbcc9e3c2..08cc5af91e 100644
    }
  
    /** Latest adapter-reported usage in the stream. */
+diff --git a/packages/storage/storage-json/src/atomic.ts b/packages/storage/storage-json/src/atomic.ts
+index 9ef8bc41..5bda0f7f 100644
+--- a/packages/storage/storage-json/src/atomic.ts
++++ b/packages/storage/storage-json/src/atomic.ts
+@@ -27,7 +27,9 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+     const handle = await open(tmp, 'wx', 0o600)
+     try {
+       await handle.writeFile(data, 'utf8')
+-      await handle.sync()
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        await handle.sync()
++      }
+     } finally {
+       await handle.close()
+     }
+@@ -47,7 +49,14 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+ /* v8 ignore start -- Windows rejects O_RDONLY directory opens; POSIX coverage exercises this. */
+ export async function fsyncDirectory(path: string): Promise<void> {
+   if (process.platform === 'win32') return
+-  const handle = await open(path, 'r')
++  if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++  let handle
++  try {
++    handle = await open(path, 'r')
++  } catch (error: unknown) {
++    if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++    throw error
++  }
+   try {
+     await handle.sync()
+   } finally {
 diff --git a/scripts/install-lefthook.mjs b/scripts/install-lefthook.mjs
-index 653fa2c8dd..fd39973759 100644
+index 653fa2c8..fd399737 100644
 --- a/scripts/install-lefthook.mjs
 +++ b/scripts/install-lefthook.mjs
 @@ -623,6 +623,11 @@ function refuseScopedHooksPath(entry) {

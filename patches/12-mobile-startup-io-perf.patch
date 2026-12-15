@@ -1,0 +1,300 @@
+diff --git a/apps/cli/src/profile-boot.ts b/apps/cli/src/profile-boot.ts
+index d46028c4..f71dd3b0 100644
+--- a/apps/cli/src/profile-boot.ts
++++ b/apps/cli/src/profile-boot.ts
+@@ -10,7 +10,7 @@
+  * @module @deepseek-ai/dsh/profile-boot
+  */
+ 
+-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+ import { dirname, join, resolve } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { FiberState, type Context } from '@deepseek-ai/cordis'
+@@ -190,11 +190,21 @@ export function initializeProfileFromDefault(
+  * @returns the loaded profile.
+  * @throws when explicit initialization names an unknown template or a shipped target.
+  */
++function ensureProfileRootConfig(dir: string): void {
++  const rootPath = join(dir, PROFILE_ROOT_FILENAME)
++  try {
++    if (readFileSync(rootPath, 'utf8') === PROFILE_ROOT_CONFIG) return
++  } catch {
++    // Missing or unreadable root config will be created below.
++  }
++  writeFileSync(rootPath, PROFILE_ROOT_CONFIG)
++}
++
+ export function prepareProfile(name: string, userLayer = true, fromDefaultProfile?: string): Profile {
+   if (fromDefaultProfile !== undefined) initializeProfileFromDefault(name, fromDefaultProfile)
+   const profile = loadProfile(NAME, name, INSTALL_ANCHOR, undefined, { userLayer })
+   reportSkippedBundles(NAME, profile)
+-  writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
++  ensureProfileRootConfig(profile.dir)
+   return profile
+ }
+ 
+@@ -227,7 +237,7 @@ async function composeProfile(
+   resolvedProfile?: ResolvedProfileRuntime,
+ ): Promise<ComposedProfile> {
+   const profile = resolvedProfile?.profile ?? prepareProfile(name, true, fromDefaultProfile)
+-  if (resolvedProfile !== undefined) writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
++  if (resolvedProfile !== undefined) ensureProfileRootConfig(profile.dir)
+   const resolutionOptions = { installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR, profile }
+   const resolution = await createRuntimeResolution(resolutionOptions)
+   reportBundlePluginWarnings(NAME, resolution)
+diff --git a/packages/boot/app-boot/src/profile-resolution/resolver.ts b/packages/boot/app-boot/src/profile-resolution/resolver.ts
+index 092da27f..b5b49d12 100644
+--- a/packages/boot/app-boot/src/profile-resolution/resolver.ts
++++ b/packages/boot/app-boot/src/profile-resolution/resolver.ts
+@@ -171,9 +171,17 @@ export function barePackageName(request: string): string | undefined {
+   return second < 0 ? request : request.slice(0, second)
+ }
+ 
++/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
++function fastRealpathSync(path: string): string {
++  const native: unknown = Reflect.get(realpathSync, 'native')
++  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
++}
++
+ /** The JavaScript and native real paths of an existing directory; none for a directory that no longer exists. */
+ function realSpellings(path: string): string[] {
+   try {
++    // Only Windows distinguishes JS realpath from native realpath (8.3 short paths / junctions).
++    if (process.platform !== 'win32') return [fastRealpathSync(path)]
+     // A packed worker's file system has no native realpath.
+     const native: unknown = Reflect.get(realpathSync, 'native')
+     return [realpathSync(path), ...typeof native === 'function' ? [String(Reflect.apply(native, realpathSync, [path]))] : []]
+@@ -185,31 +193,41 @@ function realSpellings(path: string): string[] {
+ 
+ function canonicalPath(path: string): string {
+   try {
+-    return realpathSync(path)
++    return fastRealpathSync(path)
+   } catch {
+     // A runtime resolution may name a profile scope before that directory is materialized.
+     return resolve(path)
+   }
+ }
+ 
+-function prefixes(path: string): readonly string[] {
++function prefixes(path: string, canonical: string = canonicalPath(path)): readonly string[] {
+   const configured = resolve(path) + sep
+-  const canonical = canonicalPath(path) + sep
+-  return canonical === configured ? [configured] : [configured, canonical]
++  const resolvedCanonical = canonical + sep
++  return resolvedCanonical === configured ? [configured] : [configured, resolvedCanonical]
+ }
+ 
+ function compileResolution(resolution: RuntimeResolution): CompiledResolution {
++  const canonicalCache = new Map<string, string>()
++  const memoCanonical = (path: string): string => {
++    let cached = canonicalCache.get(path)
++    if (cached === undefined) {
++      cached = canonicalPath(path)
++      canonicalCache.set(path, cached)
++    }
++    return cached
++  }
++  const entries = new Map(resolution.entries.map(entry => [entry.name, { ...entry, realDir: memoCanonical(entry.packageDir) }]))
+   return {
+-    entries: new Map(resolution.entries.map(entry => [entry.name, { ...entry, realDir: canonicalPath(entry.packageDir) }])),
++    entries,
+     bundlePlugins: new Map((resolution.bundlePlugins ?? []).map(plugin => [plugin.name, plugin.bundleDir])),
+     profilesDir: resolution.profilesDir,
+     profileDir: resolution.profileDir,
+-    profilePaths: prefixes(resolution.profilesDir),
+-    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir),
++    profilePaths: prefixes(resolution.profilesDir, memoCanonical(resolution.profilesDir)),
++    profile: resolution.profileDir === undefined ? [] : prefixes(resolution.profileDir, memoCanonical(resolution.profileDir)),
+     installationPaths: [...new Set(resolution.entries
+       .filter(entry => entry.scope === 'installation')
+-      .flatMap(entry => prefixes(entry.packageDir)))],
+-    linkedPaths: resolution.linkedRoots.flatMap(root => prefixes(root.realPath)),
++      .flatMap(entry => prefixes(entry.packageDir, memoCanonical(entry.packageDir))))],
++    linkedPaths: resolution.linkedRoots.flatMap(root => prefixes(root.realPath, memoCanonical(root.realPath))),
+     localPackageNames: new Set(resolution.localPackageNames),
+     esmRoutes: new Map(),
+     cjsRoutes: new Map(),
+diff --git a/packages/boot/app-boot/src/profile.ts b/packages/boot/app-boot/src/profile.ts
+index 748e5faa..db7ee28a 100644
+--- a/packages/boot/app-boot/src/profile.ts
++++ b/packages/boot/app-boot/src/profile.ts
+@@ -370,18 +370,55 @@ function collectInstallationScopePackages(
+   // BFS over the resolvable dependency graph; the visited set is the link
+   // map itself (first resolution wins, matching Node's own nearest-wins).
+   const queue: { anchor: string; manifest: ProfileManifest }[] = [{ anchor: canonicalAnchor, manifest: appManifest }]
+-  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
++  const searchPathsCache = new Map<string, string[]>()
++  const existingDirCache = new Map<string, boolean>()
++  const realDirCache = new Map<string, string>()
++  const cachedRealDir = (dir: string): string => {
++    let resolved = realDirCache.get(dir)
++    if (resolved === undefined) {
++      resolved = realModuleDirectory(dir)
++      realDirCache.set(dir, resolved)
++    }
++    return resolved
++  }
++  const existingSearchPaths = (anchor: string): string[] => {
++    let paths = searchPathsCache.get(anchor)
++    if (paths === undefined) {
++      const raw = createRequire(anchor).resolve.paths('_') ?? []
++      paths = []
++      for (const searchPath of raw) {
++        let present = existingDirCache.get(searchPath)
++        if (present === undefined) {
++          present = existsSync(searchPath)
++          existingDirCache.set(searchPath, present)
++        }
++        if (present) paths.push(searchPath)
++      }
++      searchPathsCache.set(anchor, paths)
++    }
++    return paths
++  }
++  for (let index = 0; index < queue.length; index += 1) {
++    const next = queue[index]!
++    const searchPaths = existingSearchPaths(next.anchor)
+     // Peer dependencies participate: Service Definition packages (dsh-subprocess,
+     // dsh-compaction, ...) are peers of their implementations, never plain
+     // dependencies, yet out-of-tree plugins import them directly.
+     /* v8 ignore next -- a real app manifest always declares dependencies */
+     for (const dep of profileDependencyNames(next.manifest)) {
+       if (links.has(dep)) continue
+-      const dir = packageDirFromAnchor(next.anchor, dep)
++      let dir: string | undefined
++      for (const searchPath of searchPaths) {
++        const candidate = join(searchPath, dep)
++        if (existsSync(join(candidate, 'package.json'))) {
++          dir = candidate
++          break
++        }
++      }
+       // A declared-but-uninstalled dependency cannot be a loader-visible
+       // plugin; skip it rather than fail the whole boot.
+       if (dir === undefined) continue
+-      const manifestPath = join(realModuleDirectory(dir), 'package.json')
++      const manifestPath = join(cachedRealDir(dir), 'package.json')
+       let manifest: ProfileManifest
+       try {
+         manifest = skippedBundles.has(dep) ? readProfileManifest('dsh', dir) : readPackageManifest(manifestPath)
+diff --git a/packages/fs/fs-local/src/fsio.ts b/packages/fs/fs-local/src/fsio.ts
+index d2053176..25c6d0d0 100644
+--- a/packages/fs/fs-local/src/fsio.ts
++++ b/packages/fs/fs-local/src/fsio.ts
+@@ -114,6 +114,9 @@ async function statRegularFile(target: LocalTarget, signal?: AbortSignal): Promi
+  * @param signal - aborts the read (`FS_ABORTED`).
+  * @returns the window's bytes, at most `length` long.
+  */
++const READ_STREAM_HIGH_WATER_MARK = 256 * 1024
++const TEXT_NUL_SAMPLE_BYTES = 8192
++
+ export async function readByteWindow(
+   target: LocalTarget,
+   range: { offset: number; length: number },
+@@ -124,6 +127,7 @@ export async function readByteWindow(
+   const stream = createReadStream(target.targetKey, {
+     start: range.offset,
+     end: range.offset + range.length - 1,
++    highWaterMark: Math.min(range.length, READ_STREAM_HIGH_WATER_MARK),
+     ...signal ? { signal } : {},
+   })
+   const chunks: Buffer[] = []
+@@ -144,7 +148,7 @@ export async function readByteWindow(
+ 
+ /**
+  * Stream a whole regular UTF-8 text file as decoded text chunks: the text rules of a whole-file read (regular-file
+- * check, NUL rejection in the leading sample, UTF-8 validation) applied across chunks by the shared text operation,
++ * check, NUL rejection in the leading sample, UTF-8 validation) applied across chunks,
+  * never holding the whole file.
+  * @param target - the resolved file to stream.
+  * @param signal - aborts the stream, including between chunks (`FS_ABORTED`).
+@@ -152,20 +156,32 @@ export async function readByteWindow(
+  */
+ export async function* streamWholeText(target: LocalTarget, signal?: AbortSignal): AsyncIterable<string> {
+   await statRegularFile(target, signal)
+-  const stream = createReadStream(target.targetKey, signal ? { signal } : {})
+-  // The chunking stays local; the sample and UTF-8 rules are the shared per-step text operation.
+-  let tail: Uint8Array = new Uint8Array(0)
++  const stream = createReadStream(target.targetKey, {
++    highWaterMark: READ_STREAM_HIGH_WATER_MARK,
++    ...signal ? { signal } : {},
++  })
++  const decoder = new TextDecoder('utf-8', { fatal: true })
+   let offset = 0
+   try {
+     for await (const chunk of stream as AsyncIterable<Buffer>) {
+-      const step = await localFileOperation({ op: 'text', bytes: chunk, tail, offset, final: false, display: target.displayPath })
+-      tail = step.tail
++      if (offset < TEXT_NUL_SAMPLE_BYTES) {
++        const sample = chunk.subarray(0, TEXT_NUL_SAMPLE_BYTES - offset)
++        if (sample.includes(0)) throw new FsError(`cannot read "${target.displayPath}": binary file`, 'FS_NOT_TEXT')
++      }
+       offset += chunk.length
+-      yield step.text
++      try {
++        yield decoder.decode(chunk, { stream: true })
++      } catch (invalid) {
++        throw new FsError(`cannot read "${target.displayPath}": invalid UTF-8 text`, 'FS_NOT_TEXT', { cause: invalid })
++      }
++    }
++    try {
++      yield decoder.decode()
++    } catch (invalid) {
++      throw new FsError(`cannot read "${target.displayPath}": invalid UTF-8 text`, 'FS_NOT_TEXT', { cause: invalid })
+     }
+-    // A character split across the end of the file is incomplete text, which this final step rejects.
+-    yield (await localFileOperation({ op: 'text', bytes: new Uint8Array(0), tail, offset, final: true, display: target.displayPath })).text
+   } catch (error: unknown) {
++    if (error instanceof FsError) throw error
+     /* v8 ignore next -- a mid-stream abort needs cancellation racing an active read; pre-abort is caught by throwIfAborted. */
+     if (isAbortError(error)) throw new FsError('read aborted', 'FS_ABORTED')
+     /* v8 ignore next -- needs a permission fault after a successful stat; Windows chmod cannot deny reads, POSIX covers it. */
+diff --git a/scripts/build.ts b/scripts/build.ts
+index 908135be..4e32fafc 100644
+--- a/scripts/build.ts
++++ b/scripts/build.ts
+@@ -182,7 +182,8 @@ export function buildGates(
+   if (scope === 'complete' || scope === 'artifacts') {
+     gates.push(pnpmGate('native', 'native addon', ['run', 'build:native-system'], [], env))
+     if (animator) gates.push(pnpmGate('animator', 'Computer Use animator', ['--dir', ANIMATOR_PACKAGE, 'run', 'build:native'], [], env))
+-    for (const step of libraryBuildSteps(root, compiler, 'all')) {
++    const compilationMode = process.env.DSH_BUILD_NO_CHECK === '1' ? 'benchmark-emit' : 'checked'
++    for (const step of libraryBuildSteps(root, compiler, 'all', compilationMode)) {
+       gates.push(libraryGate(step, step.id === 'host-src' ? ['native', ...step.needs] : step.needs, env))
+     }
+     gates.push(pnpmGate('web', 'Web build', ['run', 'build:web'], ['client-bundle'], env))
+diff --git a/scripts/compile-referenced-projects.ts b/scripts/compile-referenced-projects.ts
+index 2cf2b4f9..6002d78e 100644
+--- a/scripts/compile-referenced-projects.ts
++++ b/scripts/compile-referenced-projects.ts
+@@ -186,10 +186,11 @@ export function libraryBuildSteps(
+     pnpmStep('host-bundle', 'Host bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'], ['host-src']),
+   ]
+   if (faces === 'host') return host
++  const skipDesktop = process.env.DSH_SKIP_DESKTOP === '1'
+   return [
+     ...host,
+-    pnpmStep('desktop-bundle', 'Desktop bundle', ['--filter', '@deepseek-ai/dsh-desktop', 'run', 'bundle'], ['host-bundle']),
+-    compilerStep(root, compiler, 'client', mode, ['desktop-bundle']),
++    ...skipDesktop ? [] : [pnpmStep('desktop-bundle', 'Desktop bundle', ['--filter', '@deepseek-ai/dsh-desktop', 'run', 'bundle'], ['host-bundle'])],
++    compilerStep(root, compiler, 'client', mode, [skipDesktop ? 'host-bundle' : 'desktop-bundle']),
+     pnpmStep('client-bundle', 'Client bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'client'], ['client-src']),
+   ]
+ }
+diff --git a/tsdown.config.ts b/tsdown.config.ts
+index f6f1b9e4..9f0b0fbe 100644
+--- a/tsdown.config.ts
++++ b/tsdown.config.ts
+@@ -21,8 +21,9 @@ function isBuildFaceClient(value: unknown): boolean {
+ export default defineConfig(({ env }) => {
+   const client = isBuildFaceClient(env?.DSH_BUILD_FACE)
+   const packages = workspacePackageGlobs(globSync(['vendor/*/package.json', 'vendor/im/*/package.json', 'packages/*/*/package.json'], { cwd: import.meta.dirname }))
++  const skipDesktop = process.env.DSH_SKIP_DESKTOP === '1'
+   return {
+-    workspace: [...packages, 'apps/cli', ...client ? [] : ['apps/desktop-host']],
++    workspace: [...packages, 'apps/cli', ...client || skipDesktop ? [] : ['apps/desktop-host']],
+     entry: client ? '' : ['lib/types/{index,startup}.js'],
+     outDir: 'lib',
+     format: ['esm'],

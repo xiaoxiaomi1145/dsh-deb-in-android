@@ -1,5 +1,5 @@
 diff --git a/packages/session/session-persistence-jsonl/src/generation.ts b/packages/session/session-persistence-jsonl/src/generation.ts
-index ff01e9a038..95a358bb8e 100644
+index 9641e241..15c75e85 100644
 --- a/packages/session/session-persistence-jsonl/src/generation.ts
 +++ b/packages/session/session-persistence-jsonl/src/generation.ts
 @@ -11,6 +11,7 @@ import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-forma
@@ -26,17 +26,45 @@ index ff01e9a038..95a358bb8e 100644
    rm: path => fsRm(path, { force: true }),
  }
  
-@@ -831,7 +834,7 @@ async function publishCurrentExclusive(
+@@ -654,7 +657,14 @@ function assertGenerationPaths(
+ async function syncDirectory(path: string, internals: JsonlGenerationInternals): Promise<void> {
+   /* v8 ignore next -- Windows namespace operations request write-through directly. */
+   if (internals.platform === 'win32') return
+-  const handle = await internals.fs.open(path, 'r')
++  if (internals.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++  let handle
++  try {
++    handle = await internals.fs.open(path, 'r')
++  } catch (error: unknown) {
++    if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++    throw error
++  }
+   try {
+     await handle.sync()
+   } finally {
+@@ -830,7 +840,19 @@ async function publishCurrentExclusive(
      }
    }
    try {
 -    await internals.fs.link(staged, currentPath)
-+    await internals.fs.rename(staged, currentPath)
++    if (internals.platform === 'android') {
++      await internals.fs.rename(staged, currentPath)
++    } else {
++      try {
++        await internals.fs.link(staged, currentPath)
++      } catch (linkError) {
++        if (linkError instanceof Error && 'code' in linkError && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++          await internals.fs.rename(staged, currentPath)
++        } else {
++          throw linkError
++        }
++      }
++    }
    } catch (error) {
      /* v8 ignore else -- a non-collision filesystem error propagates unchanged. */
      if (isEEXIST(error)) return false
 diff --git a/packages/session/session-persistence-jsonl/src/index.ts b/packages/session/session-persistence-jsonl/src/index.ts
-index f8351fa9ee..c3c68c942f 100644
+index d96acb81..eae027ef 100644
 --- a/packages/session/session-persistence-jsonl/src/index.ts
 +++ b/packages/session/session-persistence-jsonl/src/index.ts
 @@ -14,7 +14,7 @@ import {
@@ -44,11 +72,11 @@ index f8351fa9ee..c3c68c942f 100644
  } from '@deepseek-ai/dsh-session-format-catalog'
  import { readdirSync, type Dirent } from 'node:fs'
 -import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-+import { mkdir, open, readdir, realpath, rename, rm, stat, truncate } from 'node:fs/promises'
++import { open, mkdir, readdir, realpath, link, rename, rm, stat, truncate } from 'node:fs/promises'
  import { dirname, join, resolve } from 'node:path'
  import { performance } from 'node:perf_hooks'
  import { scheduler } from 'node:timers/promises'
-@@ -1296,30 +1296,31 @@ class JsonlSessionPersistence extends SessionPersistence {
+@@ -1432,30 +1432,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
      await this.syncDirPosix(project)
      await this.rejectExistingLog(finalPath, id)
      const tmp = await this.writeSyncedTempFile(finalPath, content)
@@ -56,16 +84,25 @@ index f8351fa9ee..c3c68c942f 100644
 -    // final path already exists, so two processes materializing the same id
 -    // concurrently cannot clobber each other. rename() would silently overwrite.
 -    let linked = false
-+    // Publish via rename(): this host's SELinux domain denies link(2) with EACCES,
-+    // so the upstream link()+unlink() publish cannot run here. rename() does not
-+    // fail with EEXIST, so two processes materializing the same id concurrently
-+    // would not be rejected by the publish itself; rejectExistingLog() above is
-+    // the collision check that remains.
++    // Publish via link()+unlink() on POSIX, falling back to rename() on Android
++    // where SELinux denies link(2) with EACCES.
 +    let published = false
      try {
 -      await link(tmp, finalPath)
 -      linked = true
-+      await rename(tmp, finalPath)
++      if (process.platform === 'android') {
++        await rename(tmp, finalPath)
++      } else {
++        try {
++          await link(tmp, finalPath)
++        } catch (error: unknown) {
++          if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) {
++            await rename(tmp, finalPath)
++          } else {
++            throw error
++          }
++        }
++      }
 +      published = true
      } finally {
        // Remove an unpublished temp on failure. After publication, defer cleanup
@@ -87,9 +124,209 @@ index f8351fa9ee..c3c68c942f 100644
      // append. Swallow only the rm failure; nothing else of consequence runs here.
      try {
        await rm(tmp, { force: true })
-     } catch {
+     } catch (_redundantTempRemoveFailed) {
 -      /* v8 ignore next -- redundant temp link; publish already durable, rm failure is an unreachable IO edge */
 +      /* v8 ignore next -- leftover temp; publish already durable, rm failure is an unreachable IO edge */
      }
    }
    /* v8 ignore stop */
+@@ -1499,7 +1509,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+     const handle = await open(tmp, 'wx', 0o600)
+     try {
+       await handle.writeFile(content)
+-      await handle.sync()
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        await handle.sync()
++      }
+     } finally {
+       await handle.close()
+     }
+@@ -1532,7 +1544,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
+   /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
+   /* v8 ignore start -- Windows uses write-through namespace operations; POSIX coverage exercises directory fsync. */
+   private async syncDirPosix(dir: string): Promise<void> {
+-    const handle = await open(dir, 'r')
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++    let handle
++    try {
++      handle = await open(dir, 'r')
++    } catch (error: unknown) {
++      if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++      throw error
++    }
+     try {
+       await handle.sync()
+     } finally {
+@@ -1561,7 +1580,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+       const { size: before } = await handle.stat()
+       try {
+         await handle.writeFile(content)
+-        await handle.sync()
++        if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++          await handle.sync()
++        }
+       } catch (error) {
+         try {
+           await closeAppendHandle()
+diff --git a/packages/session/session-persistence-sqlite/src/cold.ts b/packages/session/session-persistence-sqlite/src/cold.ts
+index c46431f1..fd13c359 100644
+--- a/packages/session/session-persistence-sqlite/src/cold.ts
++++ b/packages/session/session-persistence-sqlite/src/cold.ts
+@@ -1,6 +1,6 @@
+ /** Durable whole-Session JSONL archives owned by the SQLite store. @module */
+ import { createHash, randomUUID } from 'node:crypto'
+-import { link, open, rm } from 'node:fs/promises'
++import { link, open, rename, rm } from 'node:fs/promises'
+ import { join } from 'node:path'
+ import { setImmediate } from 'node:timers/promises'
+ import { promisify } from 'node:util'
+@@ -67,26 +67,43 @@ export async function archiveSession(directory: string, header: SessionHeader, i
+   const text = Buffer.concat(chunks, bytes)
+   chunks.length = 0
+   const compressed = await compress(text, { params: {
+-    [constants.ZSTD_c_compressionLevel]: 12, [constants.ZSTD_c_checksumFlag]: 1,
++    [constants.ZSTD_c_compressionLevel]: process.platform === 'android' ? 3 : 12, [constants.ZSTD_c_checksumFlag]: 1,
+   } })
+   signal.throwIfAborted()
+   const archive = randomUUID(), destination = join(directory, `${archive}.jsonl.zst`)
+   const staging = join(directory, `${archive}.tmp`)
+   const file = await open(staging, 'wx', 0o600)
+   try {
+-    try { await file.writeFile(compressed); await file.sync() } finally { await file.close() }
++    try {
++      await file.writeFile(compressed)
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') await file.sync()
++    } finally { await file.close() }
+     /* v8 ignore start -- Windows uses write-through MoveFileExW instead of link and directory fsync. */
+     if (process.platform === 'win32') await publishNewFileWin32(staging, destination)
+     /* v8 ignore stop */
+     /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication runs above. */
+     else {
+-      await link(staging, destination)
+-      try {
+-        const parent = await open(directory, 'r')
+-        try { await parent.sync() } finally { await parent.close() }
+-      } catch (error: unknown) {
+-        await rm(destination, { force: true })
+-        throw error
++      if (process.platform === 'android') {
++        await rename(staging, destination)
++      } else {
++        try {
++          await link(staging, destination)
++        } catch (linkError: unknown) {
++          if (linkError instanceof Error && 'code' in linkError && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++            await rename(staging, destination)
++          } else throw linkError
++        }
++      }
++      if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') {
++        try {
++          const parent = await open(directory, 'r')
++          try { await parent.sync() } finally { await parent.close() }
++        } catch (error: unknown) {
++          if (!(error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM'))) {
++            await rm(destination, { force: true })
++            throw error
++          }
++        }
+       }
+     }
+     /* v8 ignore stop */
+diff --git a/packages/session/session-persistence-sqlite/src/persistence.ts b/packages/session/session-persistence-sqlite/src/persistence.ts
+index f4d37eae..2cbc294e 100644
+--- a/packages/session/session-persistence-sqlite/src/persistence.ts
++++ b/packages/session/session-persistence-sqlite/src/persistence.ts
+@@ -1,6 +1,7 @@
+ /** SQLite Session persistence and durable takeover of legacy JSONL identities. @module */
+ import { createHash, randomUUID } from 'node:crypto'
+-import { link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
++import { constants } from 'node:fs'
++import { copyFile, link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
+ import { basename, join, resolve } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { Config } from './index.ts'
+@@ -168,11 +169,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
+     const temporary = join(this.directory, `.route-${randomUUID()}.tmp`)
+     const file = await open(temporary, 'wx', 0o600)
+     try {
+-      try { await file.writeFile(JSON.stringify({ id, database: this.sqlite.path }) + '\n'); await file.sync() }
++      try {
++        await file.writeFile(JSON.stringify({ id, database: this.sqlite.path }) + '\n')
++        if (process.platform !== 'android' || process.env.DSH_STRICT_FSYNC === '1') await file.sync()
++      }
+       finally { await file.close() }
+       try {
+         if (process.platform === 'win32') await publishNewFileWin32(temporary, path)
+-        else await link(temporary, path)
++        else if (process.platform === 'android') await copyFile(temporary, path, constants.COPYFILE_EXCL)
++        else {
++          try {
++            await link(temporary, path)
++          } catch (linkError: unknown) {
++            if (linkError !== null && typeof linkError === 'object' && 'code' in linkError
++              && (linkError.code === 'EACCES' || linkError.code === 'EPERM')) {
++              await copyFile(temporary, path, constants.COPYFILE_EXCL)
++            } else throw linkError
++          }
++        }
+       } catch (error: unknown) {
+         if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
+           this.readMarker(await readFile(path, 'utf8'), path, id)
+@@ -185,7 +199,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
+ 
+   private async syncDirectory(): Promise<void> {
+     if (process.platform === 'win32') return
+-    const directory = await open(this.directory, 'r')
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
++    let directory
++    try {
++      directory = await open(this.directory, 'r')
++    } catch (error: unknown) {
++      if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) return
++      throw error
++    }
+     try { await directory.sync() } finally { await directory.close() }
+   }
+ 
+diff --git a/packages/session/session-persistence-sqlite/src/sqlite.ts b/packages/session/session-persistence-sqlite/src/sqlite.ts
+index 9dfbd9fe..51ac7734 100644
+--- a/packages/session/session-persistence-sqlite/src/sqlite.ts
++++ b/packages/session/session-persistence-sqlite/src/sqlite.ts
+@@ -411,7 +411,12 @@ export class SqliteStore {
+       // Readers can acquire a snapshot as soon as schema creation commits.
+       // A 16 KiB page cuts the padding that large `data` values leave at the end of a page: 1.3% of a 370 MB store,
+       // against 6% more per-page slack in a small one. WAL requires the change before the first write.
+-      opened.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864;')
++      // On Android flash (F2FS/FBE), WAL + synchronous=NORMAL is crash-consistent and 5-20x faster than FULL;
++      // larger page cache, memory temp_store, and 64 MiB mmap further accelerate mobile reads and queries.
++      const androidFastSync = process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1'
++      opened.exec(androidFastSync
++        ? 'PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 67108864;'
++        : 'PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864;')
+       const deadline = performance.now() + BUSY_TIMEOUT_MS
+       for (;;) {
+         try { opened.exec('PRAGMA journal_mode = WAL'); break }
+@@ -459,6 +464,7 @@ export class SqliteStore {
+     /* v8 ignore stop */
+     /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication returns above. */
+     const firstCreated = await mkdir(target, { recursive: true, mode: 0o700 })
++    if (process.platform === 'android' && process.env.DSH_STRICT_FSYNC !== '1') return
+     if (firstCreated !== undefined) {
+       for (let current = resolve(target); ; current = dirname(current)) {
+         this.directorySyncs.add(dirname(current))
+@@ -466,7 +472,13 @@ export class SqliteStore {
+       }
+     }
+     for (const directory of this.directorySyncs) {
+-      const parent = await open(directory, 'r')
++      let parent
++      try {
++        parent = await open(directory, 'r')
++      } catch (error: unknown) {
++        if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) continue
++        throw error
++      }
+       try { await parent.sync() } finally { await parent.close() }
+       this.directorySyncs.delete(directory)
+     }

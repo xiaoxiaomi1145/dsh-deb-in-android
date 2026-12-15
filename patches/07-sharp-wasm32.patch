@@ -1,8 +1,8 @@
 diff --git a/package.json b/package.json
-index 9dccd6008b..0123ce58ad 100644
+index 46c07fd9..a503c49a 100644
 --- a/package.json
 +++ b/package.json
-@@ -222,6 +222,9 @@
+@@ -246,6 +246,9 @@
      "verify-provider-data": "tsx packages/llm/llm-pi-ai/scripts/gen-provider-data.ts --check",
      "verify-product-use": "tsx scripts/verify-product-use.ts"
    },
