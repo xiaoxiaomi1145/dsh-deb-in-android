@@ -9,7 +9,7 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 IMAGE="${IMAGE:-termux/termux-docker:aarch64}"
 CACHE_DIR="${BUILDER_CACHE_DIR:-$ROOT/.ci-cache}"
 
-mkdir -p "$ROOT/dist" "$ROOT/logs" "$CACHE_DIR/pnpm-store" "$CACHE_DIR/apt" "$CACHE_DIR/addon" "$CACHE_DIR/sharp"
+mkdir -p "$ROOT/dist" "$ROOT/logs" "$CACHE_DIR/pnpm-store" "$CACHE_DIR/apt" "$CACHE_DIR/addon" "$CACHE_DIR/sharp" "$CACHE_DIR/tsrs"
 chmod -R 777 "$ROOT/dist" "$ROOT/logs" "$CACHE_DIR"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -171,6 +171,32 @@ VITE_EOF
   chmod +x apps/web/node_modules/.bin/vite
 fi
 
+if [ -z "${DSH_TYPESCRIPT_COMPILER:-}" ]; then
+  TSRS_PKG=$(ls -d node_modules/.pnpm/tsrs@*/node_modules/tsrs/package.json 2>/dev/null | head -1)
+  if [ -n "$TSRS_PKG" ]; then
+    TSRS_VER=$(node -p "require('./$TSRS_PKG').version" 2>/dev/null || true)
+    TSRS_BIN="/builder-cache/tsrs/tsrs-${TSRS_VER}-linux-arm64-musl"
+    if [ -n "$TSRS_VER" ] && [ ! -x "$TSRS_BIN" ]; then
+      mkdir -p /builder-cache/tsrs
+      TSRS_TMP=$(mktemp -d "$PREFIX/tmp/tsrs-XXXXXX")
+      if curl -fsSL "https://registry.npmjs.org/@tsrs/linux-arm64-musl/-/linux-arm64-musl-${TSRS_VER}.tgz" | tar -xzf - -C "$TSRS_TMP" 2>/dev/null; then
+        FOUND_TSRS=$(find "$TSRS_TMP" -type f \( -name tsrs -o -name 'tsrs-*' \) | head -1)
+        if [ -n "$FOUND_TSRS" ]; then
+          cp -f "$FOUND_TSRS" "$TSRS_BIN" && chmod +x "$TSRS_BIN"
+        fi
+      fi
+      rm -rf "$TSRS_TMP"
+    fi
+    if [ -x "$TSRS_BIN" ] && "$TSRS_BIN" --version >/dev/null 2>&1; then
+      export DSH_TYPESCRIPT_COMPILER=tsrs TSRS_BINARY="$TSRS_BIN"
+      echo "TypeScript 编译器: tsrs $TSRS_VER (linux-arm64-musl: $TSRS_BIN)"
+    else
+      export DSH_TYPESCRIPT_COMPILER=typescript6
+      echo "TypeScript 编译器: typescript6 (tsrs 不可用，自动回退)"
+    fi
+  fi
+fi
+
 GATE_CONC=$(( AVAIL_MB / 3072 ))
 [ "$GATE_CONC" -lt 1 ] && GATE_CONC=1
 [ "$GATE_CONC" -gt "$CPUS" ] && GATE_CONC="$CPUS"
@@ -178,7 +204,7 @@ GATE_CONC=$(( AVAIL_MB / 3072 ))
 HEAP_MB=$(( AVAIL_MB * 60 / 100 ))
 [ "$HEAP_MB" -lt 2048 ] && HEAP_MB=2048
 [ "$HEAP_MB" -gt 6144 ] && HEAP_MB=6144
-echo "构建参数: DSH_GATE_CONCURRENCY=$GATE_CONC NODE_HEAP=${HEAP_MB}MB"
+echo "构建参数: DSH_GATE_CONCURRENCY=$GATE_CONC NODE_HEAP=${HEAP_MB}MB COMPILER=${DSH_TYPESCRIPT_COMPILER:-auto}"
 
 PATH="$PWD/apps/web/node_modules/.bin:$PATH" \
   DSH_GATE_CONCURRENCY="$GATE_CONC" \

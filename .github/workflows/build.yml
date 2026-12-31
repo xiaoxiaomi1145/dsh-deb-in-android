@@ -96,6 +96,7 @@ jobs:
         env:
           DSH_BUILD_NO_CHECK: '1'
           DSH_SKIP_DESKTOP: '1'
+          DSH_TYPESCRIPT_COMPILER: typescript6
           NODE_OPTIONS: --max-old-space-size=3072
         run: |
           cd "$HOME/dsh-ci-src"
@@ -127,6 +128,7 @@ jobs:
           path: |
             .ci-cache/addon
             .ci-cache/sharp
+            .ci-cache/tsrs
             .ci-cache/pnpm-store
             .ci-cache/apt
           key: termux-arm64-v2-${{ hashFiles('patches/addon/node-addon-require-builtin.patch', 'scripts/build-addon.sh', 'scripts/sharp-setup.sh') }}-${{ needs.s1.outputs.tag }}

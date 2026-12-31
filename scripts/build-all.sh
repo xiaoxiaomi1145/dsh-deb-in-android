@@ -94,7 +94,33 @@ if [ "$ONLY_DEB" = "0" ]; then
   HEAP_MB=$(( ${AVAIL_MB:-2048} * 65 / 100 ))
   [ "$HEAP_MB" -lt 2048 ] && HEAP_MB=2048
   [ "$HEAP_MB" -gt 6144 ] && HEAP_MB=6144
-  hr "2. build:artifacts --profile official (CONC=$GATE_CONC, heap=${HEAP_MB}MB, noCheck=${DSH_BUILD_NO_CHECK:-1}, skipDesktop=${DSH_SKIP_DESKTOP:-1})"
+  if [ -z "${DSH_TYPESCRIPT_COMPILER:-}" ]; then
+    TSRS_PKG=$(ls -d node_modules/.pnpm/tsrs@*/node_modules/tsrs/package.json 2>/dev/null | head -1)
+    if [ -n "$TSRS_PKG" ]; then
+      TSRS_VER=$(node -p "require('./$TSRS_PKG').version" 2>/dev/null || true)
+      TSRS_CACHE="${TSRS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dsh-builder/tsrs}"
+      TSRS_BIN="$TSRS_CACHE/tsrs-${TSRS_VER}-linux-arm64-musl"
+      if [ -n "$TSRS_VER" ] && [ ! -x "$TSRS_BIN" ]; then
+        mkdir -p "$TSRS_CACHE"
+        TSRS_TMP=$(mktemp -d "${TMPDIR:-/tmp}/tsrs-XXXXXX")
+        if curl -fsSL "https://registry.npmjs.org/@tsrs/linux-arm64-musl/-/linux-arm64-musl-${TSRS_VER}.tgz" | tar -xzf - -C "$TSRS_TMP" 2>/dev/null; then
+          FOUND_TSRS=$(find "$TSRS_TMP" -type f \( -name tsrs -o -name 'tsrs-*' \) | head -1)
+          if [ -n "$FOUND_TSRS" ]; then
+            cp -f "$FOUND_TSRS" "$TSRS_BIN" && chmod +x "$TSRS_BIN"
+          fi
+        fi
+        rm -rf "$TSRS_TMP"
+      fi
+      if [ -x "$TSRS_BIN" ] && "$TSRS_BIN" --version >/dev/null 2>&1; then
+        export DSH_TYPESCRIPT_COMPILER=tsrs TSRS_BINARY="$TSRS_BIN"
+        echo "TypeScript 编译器: tsrs $TSRS_VER (linux-arm64-musl)"
+      else
+        export DSH_TYPESCRIPT_COMPILER=typescript6
+        echo "TypeScript 编译器: typescript6 (tsrs 回退)"
+      fi
+    fi
+  fi
+  hr "2. build:artifacts --profile official (CONC=$GATE_CONC, heap=${HEAP_MB}MB, compiler=${DSH_TYPESCRIPT_COMPILER:-auto}, noCheck=${DSH_BUILD_NO_CHECK:-1}, skipDesktop=${DSH_SKIP_DESKTOP:-1})"
   s=$(ts)
   DSH_GATE_CONCURRENCY="$GATE_CONC" \
     DSH_BUILD_NO_CHECK="${DSH_BUILD_NO_CHECK:-1}" \
