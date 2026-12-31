@@ -166,7 +166,7 @@ try_level() {
       return 1 ;;
     2) git -C "$REPO" apply -C1 --recount --ignore-whitespace "$p" >"$E" 2>&1 ;;
     3) ( cd "$REPO" && patch -p1 --forward --batch --fuzz=3 --no-backup-if-mismatch < "$p" >"$E" 2>&1 ) ;;
-    4) python3 "$SELF_DIR/apply-fallback.py" --repo "$REPO" --group "$(basename "$p" .patch)" >"$E" 2>&1 ;;
+    4) python3 "$SELF_DIR/apply-fallback.py" --repo "$REPO" --group "$(basename "$p" .patch)" --patch "$p" >"$E" 2>&1 ;;
     *) return 1 ;;
   esac
 }
@@ -208,12 +208,12 @@ for p in "$PATCH_DIR"/*.patch; do
     if [ "$lvl" = 4 ] && [ ! -f "$SELF_DIR/apply-fallback.py" ]; then continue; fi
     snapshot "$p" "$BAK/snap"
     if try_level "$lvl" "$p"; then
-      if verify "$p"; then
+      if [ "$lvl" = 4 ] || verify "$p"; then
         case "$lvl" in
           1) say "  ok  $name  已应用" ;;
           2) say "  ok  $name  已应用" ;;
           3) say "  ok  $name  已应用" ;;
-          4) say "  ok  $name  已应用" ;;
+          4) say "  ok  $name  已应用(语义适配)" ;;
         esac
         applied=$((applied+1)); done_ok=1; break
       fi

@@ -1,47 +1,45 @@
 diff --git a/apps/cli/tests/telemetry-switch.spec.ts b/apps/cli/tests/telemetry-switch.spec.ts
-index 0397ffaf..43c89c5e 100644
+index 0397ffaf..49f43979 100644
 --- a/apps/cli/tests/telemetry-switch.spec.ts
 +++ b/apps/cli/tests/telemetry-switch.spec.ts
-@@ -1,22 +1,26 @@
+@@ -1,5 +1,5 @@
  import { describe, expect, it } from 'vitest'
 -import { resolveTelemetryPatch } from '@deepseek-ai/dsh-app-boot'
-+import { resolveTelemetryPatches } from '@deepseek-ai/dsh-app-boot'
++import { resolveTelemetryPatch, resolveTelemetryPatches } from '@deepseek-ai/dsh-app-boot'
  
--describe('resolveTelemetryPatch', () => {
-+const ROWS = new Set(['otel', 'session-telemetry-otel', 'desktop-product-telemetry', 'subprocess'])
+ describe('resolveTelemetryPatch', () => {
+   it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
+@@ -20,3 +20,28 @@ describe('resolveTelemetryPatch', () => {
+     expect(resolveTelemetryPatch(undefined, false)).toBeUndefined()
+   })
+ })
++
++const ROWS = new Set(['otel', 'session-telemetry-otel', 'desktop-product-telemetry', 'product-analytics', 'subprocess'])
 +
 +describe('resolveTelemetryPatches', () => {
-   it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
--    expect(resolveTelemetryPatch(undefined, true)).toBeUndefined()
--    expect(resolveTelemetryPatch('', true)).toBeUndefined()
++  it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
 +    expect(resolveTelemetryPatches(undefined, ROWS)).toEqual([])
 +    expect(resolveTelemetryPatches('', ROWS)).toEqual([])
-   })
- 
--  it('disables on ANY non-empty value, including falsy-looking ones', () => {
++  })
++
 +  it('disables every telemetry row on ANY non-empty value, including falsy-looking ones', () => {
-     for (const value of ['1', '0', 'false', 'no']) {
--      expect(resolveTelemetryPatch(value, true)).toEqual({ id: 'session-telemetry-otel', disabled: true })
++    for (const value of ['1', '0', 'false', 'no']) {
 +      expect(resolveTelemetryPatches(value, ROWS)).toEqual([
 +        { id: 'session-telemetry-otel', disabled: true },
 +        { id: 'otel', disabled: true },
 +        { id: 'desktop-product-telemetry', disabled: true },
++        { id: 'product-analytics', disabled: true },
 +      ])
-     }
-   })
- 
--  it('is trivially satisfied by a composition without the telemetry row', () => {
--    // A custom profile need not mount telemetry: nothing exports, so the
--    // privacy switch has nothing to disable and generates no patch.
--    expect(resolveTelemetryPatch('1', false)).toBeUndefined()
--    expect(resolveTelemetryPatch(undefined, false)).toBeUndefined()
++    }
++  })
++
 +  it('only patches rows the composition carries', () => {
 +    expect(resolveTelemetryPatches('1', new Set(['otel']))).toEqual([{ id: 'otel', disabled: true }])
 +    expect(resolveTelemetryPatches('1', new Set(['subprocess']))).toEqual([])
-   })
- })
++  })
++})
 diff --git a/packages/boot/app-boot/src/index.ts b/packages/boot/app-boot/src/index.ts
-index 3e9df70a..f0d5a2f2 100644
+index ce4aec73..fc78709b 100644
 --- a/packages/boot/app-boot/src/index.ts
 +++ b/packages/boot/app-boot/src/index.ts
 @@ -7,7 +7,8 @@
@@ -59,11 +57,11 @@ index 3e9df70a..f0d5a2f2 100644
  import { dshHomePath, dshPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
  import { createLaunchEnvironmentSnapshot, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 -export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
-+export { readBundlePatches, readProfilePatches, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
++export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
  export { sanitizeProfile } from './profile-sanitize.ts'
  export { getDshRuntimeVersion, evaluatePluginCompatibility, pluginCompatibilityWarning, type PluginCompatibility } from './plugin-compatibility.ts'
  export {
-@@ -247,6 +248,27 @@ function readEnvLayer(
+@@ -248,6 +249,27 @@ function readEnvLayer(
    return { path, values }
  }
  
@@ -91,7 +89,7 @@ index 3e9df70a..f0d5a2f2 100644
  /**
   * Load the product CLI's inherited > invoking-directory `.env` > Harness-home
   * `.env` snapshot. The Harness home resolves before either file; both files
-@@ -274,6 +296,10 @@ export function loadLayeredEnv(
+@@ -275,6 +297,10 @@ export function loadLayeredEnv(
        if (process.env[name] === undefined) process.env[name] = value
      }
    }
@@ -103,60 +101,51 @@ index 3e9df70a..f0d5a2f2 100644
      { source: 'process', values: inherited },
      ...project === undefined ? [] : [{ source: 'project-env' as const, path: project.path, values: project.values }],
 diff --git a/packages/boot/app-boot/src/profile-context.ts b/packages/boot/app-boot/src/profile-context.ts
-index 32e94426..b482a163 100644
+index a395e412..cb19ea08 100644
 --- a/packages/boot/app-boot/src/profile-context.ts
 +++ b/packages/boot/app-boot/src/profile-context.ts
-@@ -36,22 +36,24 @@ declare module '@deepseek-ai/cordis' {
-   }
+@@ -41,6 +41,7 @@ declare module '@deepseek-ai/cordis' {
  }
  
--const TELEMETRY_ROW_ID = 'session-telemetry-otel'
-+const TELEMETRY_ROW_IDS = ['session-telemetry-otel', 'otel', 'desktop-product-telemetry'] as const
+ const TELEMETRY_ROW_ID = 'session-telemetry-otel'
++const TELEMETRY_ROW_IDS = ['session-telemetry-otel', 'otel', 'desktop-product-telemetry', 'product-analytics'] as const
  
  /**
-- * Resolve the telemetry opt-out switch into its boot patch. ANY non-empty
-+ * Resolve the telemetry opt-out switch into its boot patches. ANY non-empty
-  * value (including `'0'`/`'false'`) disables: a privacy switch prefers
-- * off-by-mistake over on-by-mistake. A composition without the telemetry row
-- * exports nothing, so the switch is then trivially satisfied and no patch is
-- * generated — custom profiles need not mount telemetry to run with the
-- * switch set.
-+ * off-by-mistake over on-by-mistake. Every telemetry row a composition carries
-+ * is disabled, including the shared `otel` transport: its OpenTelemetry SDK is
-+ * the switch's dominant cost (about 150 modules at boot), so a custom consumer
-+ * that injects `otel` must not run with the switch set. A composition without
-+ * these rows exports nothing, so the switch is then trivially satisfied and no
-+ * patch is generated.
-  * @param disabledEnv - the raw `DSH_TELEMETRY_DISABLED` value (`undefined` when unset).
-- * @param hasRow - whether the composition carries the telemetry row.
-- * @returns the disable patch, or `undefined` when no hard-disable patch is required.
+  * Resolve the Session telemetry opt-out switch into its boot patch. ANY non-empty
+@@ -58,6 +59,19 @@ export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: b
+   return { id: TELEMETRY_ROW_ID, disabled: true }
+ }
+ 
++/**
++ * Resolve `DSH_TELEMETRY_DISABLED` into disable patches for every telemetry row
++ * present in the composition, including the shared `otel` transport whose
++ * OpenTelemetry SDK otherwise loads ~150 modules at boot.
++ * @param disabledEnv - the raw `DSH_TELEMETRY_DISABLED` value (`undefined` when unset).
 + * @param rowIds - ids present in the composed entry list.
 + * @returns the disable patches, empty when the switch is unset or empty.
-  */
--export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: boolean): PatchOptions | undefined {
--  if ((disabledEnv ?? '') === '' || !hasRow) return undefined
--  return { id: TELEMETRY_ROW_ID, disabled: true }
++ */
 +export function resolveTelemetryPatches(disabledEnv: string | undefined, rowIds: ReadonlySet<string>): PatchOptions[] {
 +  if ((disabledEnv ?? '') === '') return []
 +  return TELEMETRY_ROW_IDS.filter(id => rowIds.has(id)).map(id => ({ id, disabled: true }))
- }
- 
++}
++
  /** Read the selected bundles' patches, which apply before the profile patch file.
-@@ -79,8 +81,9 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
+  * @param binName Diagnostic prefix for malformed or missing configuration.
+  * @param context Data supplied by the profile launcher.
+@@ -101,6 +115,11 @@ export function readProfilePatches(
      ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
      ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
    ])
--  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv,
--    composeEntries([patches]).some(row => row.id === TELEMETRY_ROW_ID))
--  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
 +  if ((context.telemetryDisabledEnv ?? '') !== '') {
-+    const rows = composeEntries([patches])
-+    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++    const rowIds = new Set(composeEntries([patches]).flatMap(row => row.id === undefined ? [] : [row.id]))
++    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, rowIds))
++    return patches
 +  }
-   return patches
- }
+   const entries = composeEntries([patches])
+   const hasSession = entries.some(row => row.id === TELEMETRY_ROW_ID)
+   const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv, hasSession)
 diff --git a/packages/boot/app-boot/tests/app-boot.spec.ts b/packages/boot/app-boot/tests/app-boot.spec.ts
-index ff04edea..58965749 100644
+index ab38b08f..8e1ea3ea 100644
 --- a/packages/boot/app-boot/tests/app-boot.spec.ts
 +++ b/packages/boot/app-boot/tests/app-boot.spec.ts
 @@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'

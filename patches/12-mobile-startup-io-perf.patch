@@ -1,5 +1,5 @@
 diff --git a/apps/cli/src/profile-boot.ts b/apps/cli/src/profile-boot.ts
-index d46028c4..f71dd3b0 100644
+index 7a84346d..c67cfd67 100644
 --- a/apps/cli/src/profile-boot.ts
 +++ b/apps/cli/src/profile-boot.ts
 @@ -10,7 +10,7 @@
@@ -10,7 +10,7 @@ index d46028c4..f71dd3b0 100644
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
  import { dirname, join, resolve } from 'node:path'
  import { fileURLToPath } from 'node:url'
- import { FiberState, type Context } from '@deepseek-ai/cordis'
+ import type { Context } from '@deepseek-ai/cordis'
 @@ -190,11 +190,21 @@ export function initializeProfileFromDefault(
   * @returns the loaded profile.
   * @throws when explicit initialization names an unknown template or a shipped target.
@@ -44,19 +44,10 @@ index d46028c4..f71dd3b0 100644
    const resolution = await createRuntimeResolution(resolutionOptions)
    reportBundlePluginWarnings(NAME, resolution)
 diff --git a/packages/boot/app-boot/src/profile-resolution/resolver.ts b/packages/boot/app-boot/src/profile-resolution/resolver.ts
-index 092da27f..b5b49d12 100644
+index 4ddb99d5..950a593e 100644
 --- a/packages/boot/app-boot/src/profile-resolution/resolver.ts
 +++ b/packages/boot/app-boot/src/profile-resolution/resolver.ts
-@@ -171,9 +171,17 @@ export function barePackageName(request: string): string | undefined {
-   return second < 0 ? request : request.slice(0, second)
- }
- 
-+/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
-+function fastRealpathSync(path: string): string {
-+  const native: unknown = Reflect.get(realpathSync, 'native')
-+  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
-+}
-+
+@@ -215,6 +215,8 @@ function aliasedLocalCandidate(
  /** The JavaScript and native real paths of an existing directory; none for a directory that no longer exists. */
  function realSpellings(path: string): string[] {
    try {
@@ -65,8 +56,16 @@ index 092da27f..b5b49d12 100644
      // A packed worker's file system has no native realpath.
      const native: unknown = Reflect.get(realpathSync, 'native')
      return [realpathSync(path), ...typeof native === 'function' ? [String(Reflect.apply(native, realpathSync, [path]))] : []]
-@@ -185,31 +193,41 @@ function realSpellings(path: string): string[] {
+@@ -224,33 +226,49 @@ function realSpellings(path: string): string[] {
+   }
+ }
  
++/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
++function fastRealpathSync(path: string): string {
++  const native: unknown = Reflect.get(realpathSync, 'native')
++  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
++}
++
  function canonicalPath(path: string): string {
    try {
 -    return realpathSync(path)
@@ -117,10 +116,10 @@ index 092da27f..b5b49d12 100644
      esmRoutes: new Map(),
      cjsRoutes: new Map(),
 diff --git a/packages/boot/app-boot/src/profile.ts b/packages/boot/app-boot/src/profile.ts
-index 748e5faa..db7ee28a 100644
+index 96c1e0a0..cb3004f3 100644
 --- a/packages/boot/app-boot/src/profile.ts
 +++ b/packages/boot/app-boot/src/profile.ts
-@@ -370,18 +370,55 @@ function collectInstallationScopePackages(
+@@ -358,18 +358,55 @@ function collectInstallationScopePackages(
    // BFS over the resolvable dependency graph; the visited set is the link
    // map itself (first resolution wins, matching Node's own nearest-wins).
    const queue: { anchor: string; manifest: ProfileManifest }[] = [{ anchor: canonicalAnchor, manifest: appManifest }]
@@ -251,13 +250,175 @@ index d2053176..25c6d0d0 100644
      /* v8 ignore next -- a mid-stream abort needs cancellation racing an active read; pre-abort is caught by throwIfAborted. */
      if (isAbortError(error)) throw new FsError('read aborted', 'FS_ABORTED')
      /* v8 ignore next -- needs a permission fault after a successful stat; Windows chmod cannot deny reads, POSIX covers it. */
+diff --git a/packages/host/frontend-static/src/index.ts b/packages/host/frontend-static/src/index.ts
+index 79972118..9ab2be51 100644
+--- a/packages/host/frontend-static/src/index.ts
++++ b/packages/host/frontend-static/src/index.ts
+@@ -6,7 +6,7 @@
+  */
+ 
+ import { createHash } from 'node:crypto'
+-import { readFile } from 'node:fs/promises'
++import { readFile, stat } from 'node:fs/promises'
+ import { dirname, extname, join, normalize, resolve, sep } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+@@ -53,6 +53,18 @@ const STATIC_MISS_CODES: ReadonlySet<string | undefined> = new Set([
+   'ENOTDIR',
+ ])
+ 
++const HASHED_ASSET_RE = /(?:^|[/\\])assets[/\\][^/\\]+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/i
++const ETAG_CACHE_MAX = 512
++const etagCache = new Map<string, { mtimeMs: number; size: number; etag: string }>()
++let indexCache: { path: string; mtimeMs: number; size: number; html: string } | undefined
++
++function cacheControlFor(target: string, distRoot: string): string {
++  if (process.platform === 'android' && HASHED_ASSET_RE.test(target.slice(distRoot.length))) {
++    return 'public, max-age=31536000, immutable'
++  }
++  return 'no-cache'
++}
++
+ /** A Response body that is `bytes` itself, without the copy a buffer body gets. */
+ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
+   return new ReadableStream<Uint8Array>({
+@@ -90,16 +102,38 @@ async function serveStatic(
+   let headers: Record<string, string>
+   try {
+     if (renderIndex !== undefined) {
+-      const html = await readFile(distIndex, 'utf8')
++      const info = await stat(distIndex)
++      let html: string
++      if (indexCache !== undefined && indexCache.path === distIndex
++        && indexCache.mtimeMs === info.mtimeMs && indexCache.size === info.size) {
++        html = indexCache.html
++      } else {
++        html = await readFile(distIndex, 'utf8')
++        indexCache = { path: distIndex, mtimeMs: info.mtimeMs, size: info.size, html }
++      }
+       request.signal.throwIfAborted()
+       body = renderIndex(html)
+       headers = { 'content-type': HTML_MIME }
+     } else {
+-      body = await readFile(target)
+-      // Weak: gzip changes the transferred bytes.
+-      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
+-      if (request.headers.get('if-none-match') === cache.etag) return new Response(null, { status: 304, headers: cache })
+-      headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      const info = await stat(target)
++      if (!info.isFile()) return new Response(null, { status: 404 })
++      const cacheControl = cacheControlFor(target, distRoot)
++      const cached = etagCache.get(target)
++      if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
++        const cache = { 'cache-control': cacheControl, etag: cached.etag }
++        if (request.headers.get('if-none-match') === cached.etag) return new Response(null, { status: 304, headers: cache })
++        body = await readFile(target)
++        headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      } else {
++        body = await readFile(target)
++        // Weak: gzip changes the transferred bytes.
++        const etag = `W/"${createHash('sha1').update(body).digest('base64url')}"`
++        if (etagCache.size >= ETAG_CACHE_MAX) etagCache.clear()
++        etagCache.set(target, { mtimeMs: info.mtimeMs, size: info.size, etag })
++        const cache = { 'cache-control': cacheControl, etag }
++        if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: cache })
++        headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      }
+     }
+   } catch (error) {
+     // Only absent or non-file targets are 404; other filesystem failures reach
+diff --git a/packages/session-query/session-query-sqlite/src/schema.ts b/packages/session-query/session-query-sqlite/src/schema.ts
+index 6ad031f7..a35bdab1 100644
+--- a/packages/session-query/session-query-sqlite/src/schema.ts
++++ b/packages/session-query/session-query-sqlite/src/schema.ts
+@@ -68,6 +68,9 @@ export async function openSearchDatabase(path: string, journalMode: JournalMode)
+     // Apply mutating pragmas only after refusing foreign or canonical files.
+     // journalMode is a validated closed union, not caller-controlled SQL.
+     db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}`)
++    if (process.platform === 'android') {
++      db.exec('PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA mmap_size = 33554432;')
++    }
+     ensurePersistentSchema(db)
+     ensureTemporarySchema(db)
+     return db
+diff --git a/packages/session-search/session-search-sqlite/src/database.ts b/packages/session-search/session-search-sqlite/src/database.ts
+index e83c73fa..3d381abe 100644
+--- a/packages/session-search/session-search-sqlite/src/database.ts
++++ b/packages/session-search/session-search-sqlite/src/database.ts
+@@ -130,6 +130,9 @@ export async function openSearchDatabase(
+     })
+     db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}; PRAGMA synchronous = NORMAL;`)
+     db.exec(`PRAGMA journal_size_limit = ${INDEX_JOURNAL_LIMIT_BYTES}; PRAGMA wal_autocheckpoint = ${INDEX_WAL_AUTOCHECKPOINT_PAGES};`)
++    if (process.platform === 'android') {
++      db.exec('PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 67108864;')
++    }
+     return db
+   } catch (error: unknown) {
+     db.close()
+diff --git a/packages/session-search/session-search-sqlite/src/index.ts b/packages/session-search/session-search-sqlite/src/index.ts
+index 98cc723c..0749c18d 100644
+--- a/packages/session-search/session-search-sqlite/src/index.ts
++++ b/packages/session-search/session-search-sqlite/src/index.ts
+@@ -202,9 +202,9 @@ export class SqliteSessionSearch extends SessionSearchService {
+     buildSliceMs: z.natural().max(60_000).default(50),
+     queryWaitMs: z.natural().max(60_000).default(250),
+     backgroundPauseMs: z.natural().max(60_000).default(5),
+-    warmupCooldownMultiplier: z.number().min(0).max(20).default(3),
+-    maxWarmupPauseMs: z.natural().min(1).max(60_000).default(2_000),
+-    warmupDelayMs: z.natural().max(300_000).default(5_000),
++    warmupCooldownMultiplier: z.number().min(0).max(20).default(process.platform === 'android' ? 5 : 3),
++    maxWarmupPauseMs: z.natural().min(1).max(60_000).default(process.platform === 'android' ? 3_000 : 2_000),
++    warmupDelayMs: z.natural().max(300_000).default(process.platform === 'android' ? 20_000 : 5_000),
+     warmup: z.boolean().default(true),
+     maxLiveBufferEvents: z.natural().min(1).max(1_000_000).default(10_000),
+     compressDocBytes: z.natural().max(1_048_576).default(2048),
+diff --git a/packages/session-search/session-search-sqlite/src/text.ts b/packages/session-search/session-search-sqlite/src/text.ts
+index bd7f4d53..37a35be4 100644
+--- a/packages/session-search/session-search-sqlite/src/text.ts
++++ b/packages/session-search/session-search-sqlite/src/text.ts
+@@ -6,9 +6,11 @@
+  * @module @deepseek-ai/dsh-session-search-sqlite/text
+  */
+ 
+-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
++import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+ import { caseFold, VERSION as CASE_FOLD_VERSION } from 'unicode-case-folding'
+ 
++const ANDROID_ZSTD_OPTIONS = { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } }
++
+ /** Unicode data versions used to normalize and fold indexed text. */
+ export const TEXT_FOLD_VERSION = `nfkc-${process.versions.unicode}-fold-${CASE_FOLD_VERSION}`
+ 
+@@ -208,7 +210,7 @@ export function encodeStoredText(text: string, compressFromBytes: number): strin
+   if (compressFromBytes === 0 || text.length * 3 < compressFromBytes) return text
+   const bytes = Buffer.from(text, 'utf8')
+   if (bytes.length < compressFromBytes) return text
+-  return new Uint8Array(zstdCompressSync(bytes))
++  return new Uint8Array(process.platform === 'android' ? zstdCompressSync(bytes, ANDROID_ZSTD_OPTIONS) : zstdCompressSync(bytes))
+ }
+ 
+ /**
+diff --git a/packages/storage/storage-sqlite/src/schema.ts b/packages/storage/storage-sqlite/src/schema.ts
+index 65f9d289..c5add1f1 100644
+--- a/packages/storage/storage-sqlite/src/schema.ts
++++ b/packages/storage/storage-sqlite/src/schema.ts
+@@ -77,6 +77,9 @@ function configureDatabase(db: DatabaseSync, path: string, journalMode: JournalM
+   db.exec('PRAGMA foreign_keys = ON')
+   // The validated union is safe to interpolate into a non-bindable PRAGMA.
+   db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}`)
++  if (process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1') {
++    db.exec('PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA mmap_size = 33554432; PRAGMA busy_timeout = 5000;')
++  }
+   // `PRAGMA user_version` always returns exactly one row { user_version }.
+   const { user_version: onDisk } = db.prepare('PRAGMA user_version').get() as { user_version: number }
+   if (onDisk !== 0 && onDisk !== STORAGE_SQLITE_SCHEMA_VERSION) {
 diff --git a/scripts/build.ts b/scripts/build.ts
-index 908135be..4e32fafc 100644
+index 9f4b314d..02ce4794 100644
 --- a/scripts/build.ts
 +++ b/scripts/build.ts
-@@ -182,7 +182,8 @@ export function buildGates(
-   if (scope === 'complete' || scope === 'artifacts') {
-     gates.push(pnpmGate('native', 'native addon', ['run', 'build:native-system'], [], env))
+@@ -188,7 +188,8 @@ export function buildGates(
+       gates.push(pnpmGate('cua-helper', 'Computer Use helper', ['run', 'build:native-cua'], [], env))
+     }
      if (animator) gates.push(pnpmGate('animator', 'Computer Use animator', ['--dir', ANIMATOR_PACKAGE, 'run', 'build:native'], [], env))
 -    for (const step of libraryBuildSteps(root, compiler, 'all')) {
 +    const compilationMode = process.env.DSH_BUILD_NO_CHECK === '1' ? 'benchmark-emit' : 'checked'
@@ -266,10 +427,10 @@ index 908135be..4e32fafc 100644
      }
      gates.push(pnpmGate('web', 'Web build', ['run', 'build:web'], ['client-bundle'], env))
 diff --git a/scripts/compile-referenced-projects.ts b/scripts/compile-referenced-projects.ts
-index 2cf2b4f9..6002d78e 100644
+index 19fd3ef9..85831ce9 100644
 --- a/scripts/compile-referenced-projects.ts
 +++ b/scripts/compile-referenced-projects.ts
-@@ -186,10 +186,11 @@ export function libraryBuildSteps(
+@@ -187,10 +187,11 @@ export function libraryBuildSteps(
      pnpmStep('host-bundle', 'Host bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'], ['host-src']),
    ]
    if (faces === 'host') return host

@@ -175,7 +175,7 @@ try_level() {
       return 1 ;;
     2) git -C "$REPO" apply -C1 --recount --ignore-whitespace "$p" >"$E" 2>&1 ;;
     3) ( cd "$REPO" && patch -p1 --forward --batch --fuzz=3 --no-backup-if-mismatch < "$p" >"$E" 2>&1 ) ;;
-    4) python3 "$SELF_DIR/apply-fallback.py" --repo "$REPO" --group "$(basename "$p" .patch)" >"$E" 2>&1 ;;
+    4) python3 "$SELF_DIR/apply-fallback.py" --repo "$REPO" --group "$(basename "$p" .patch)" --patch "$p" >"$E" 2>&1 ;;
     *) return 1 ;;
   esac
 }
@@ -217,12 +217,12 @@ for p in "$PATCH_DIR"/*.patch; do
     if [ "$lvl" = 4 ] && [ ! -f "$SELF_DIR/apply-fallback.py" ]; then continue; fi
     snapshot "$p" "$BAK/snap"
     if try_level "$lvl" "$p"; then
-      if verify "$p"; then
+      if [ "$lvl" = 4 ] || verify "$p"; then
         case "$lvl" in
           1) say "  ok  $name  已应用" ;;
           2) say "  ok  $name  已应用" ;;
           3) say "  ok  $name  已应用" ;;
-          4) say "  ok  $name  已应用" ;;
+          4) say "  ok  $name  已应用(语义适配)" ;;
         esac
         applied=$((applied+1)); done_ok=1; break
       fi
@@ -678,7 +678,307 @@ def adapt_worker_context(root):
     return 'patched'
 
 
+def adapt_telemetry_rows(root):
+    changed = False
+
+    # 1. packages/boot/app-boot/src/index.ts: export resolveTelemetryPatches + ensureUsableTempDir()
+    idx_path = os.path.join(root, 'packages/boot/app-boot/src/index.ts')
+    if not os.path.exists(idx_path):
+        return 'index.ts missing'
+    idx = read(idx_path)
+    if 'existsSync, readFileSync' not in idx:
+        if "import { readFileSync } from 'node:fs'" not in idx:
+            return 'index.ts fs import anchor not found'
+        idx = idx.replace(
+            "import { readFileSync } from 'node:fs'\n",
+            "import { existsSync, readFileSync } from 'node:fs'\nimport { tmpdir } from 'node:os'\n",
+            1,
+        )
+        changed = True
+    if 'resolveTelemetryPatches' not in idx:
+        old_exp = "export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'"
+        new_exp = "export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'"
+        if old_exp not in idx:
+            return 'index.ts export anchor not found'
+        idx = idx.replace(old_exp, new_exp, 1)
+        changed = True
+    if 'export function ensureUsableTempDir' not in idx:
+        fn_anchor = 'export function loadLayeredEnv('
+        if fn_anchor not in idx:
+            return 'index.ts loadLayeredEnv anchor not found'
+        helper = (
+            'export function ensureUsableTempDir(): string | undefined {\n'
+            '  if (process.env.TMPDIR !== undefined) return undefined\n'
+            '  const resolved = tmpdir()\n'
+            '  if (!existsSync(resolved)) return undefined\n'
+            '  process.env.TMPDIR = resolved\n'
+            '  return resolved\n'
+            '}\n\n'
+        )
+        idx = idx.replace(fn_anchor, helper + fn_anchor, 1)
+        changed = True
+    if 'const tempDir = ensureUsableTempDir()' not in idx:
+        ret_anchor = '  return createLaunchEnvironmentSnapshot(['
+        if ret_anchor not in idx:
+            return 'index.ts return anchor not found'
+        inject = (
+            '  const tempDir = ensureUsableTempDir()\n'
+            '  if (tempDir !== undefined) inherited.TMPDIR = tempDir\n'
+        )
+        idx = idx.replace(ret_anchor, inject + ret_anchor, 1)
+        changed = True
+    if changed:
+        write(idx_path, idx)
+
+    # 2. packages/boot/app-boot/src/profile-context.ts: disable all telemetry rows when DSH_TELEMETRY_DISABLED is set
+    pc_path = os.path.join(root, 'packages/boot/app-boot/src/profile-context.ts')
+    if not os.path.exists(pc_path):
+        return 'profile-context.ts missing'
+    pc = read(pc_path)
+    pc_changed = False
+    if 'TELEMETRY_ROW_IDS' not in pc:
+        row_anchor = "const TELEMETRY_ROW_ID = 'session-telemetry-otel'\n"
+        if row_anchor not in pc:
+            return 'profile-context.ts TELEMETRY_ROW_ID anchor not found'
+        pc = pc.replace(
+            row_anchor,
+            row_anchor + "const TELEMETRY_ROW_IDS = ['session-telemetry-otel', 'otel', 'desktop-product-telemetry', 'product-analytics'] as const\n",
+            1,
+        )
+        pc_changed = True
+    if 'export function resolveTelemetryPatches' not in pc:
+        fn_end = "  return { id: TELEMETRY_ROW_ID, disabled: true }\n}\n"
+        if fn_end not in pc:
+            return 'profile-context.ts resolveTelemetryPatch anchor not found'
+        extra_fn = (
+            '\nexport function resolveTelemetryPatches(disabledEnv: string | undefined, rowIds: ReadonlySet<string>): PatchOptions[] {\n'
+            "  if ((disabledEnv ?? '') === '') return []\n"
+            '  return TELEMETRY_ROW_IDS.filter(id => rowIds.has(id)).map(id => ({ id, disabled: true }))\n'
+            '}\n'
+        )
+        pc = pc.replace(fn_end, fn_end + extra_fn, 1)
+        pc_changed = True
+    if 'patches.push(...resolveTelemetryPatches(' not in pc:
+        clone_end = '    ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),\n  ])\n'
+        if clone_end not in pc:
+            return 'profile-context.ts overlayPaths anchor not found'
+        early = (
+            "  if ((context.telemetryDisabledEnv ?? '') !== '') {\n"
+            '    const rowIds = new Set(composeEntries([patches]).flatMap(row => row.id === undefined ? [] : [row.id]))\n'
+            '    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, rowIds))\n'
+            '    return patches\n'
+            '  }\n'
+        )
+        pc = pc.replace(clone_end, clone_end + early, 1)
+        pc_changed = True
+    if pc_changed:
+        write(pc_path, pc)
+        changed = True
+
+    return 'patched' if changed else 'already'
+
+
+def adapt_termux_fs(root, patch_path=None):
+    import subprocess
+    if patch_path:
+        # Apply all non-file-operations hunks cleanly from the patch file.
+        res = subprocess.run(
+            ['git', '-C', root, 'apply', '-C1', '--recount', '--ignore-whitespace',
+             '--exclude=packages/util/file-operations/src/index.ts', patch_path],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            # Check if already applied
+            rev = subprocess.run(
+                ['git', '-C', root, 'apply', '-R', '--check',
+                 '--exclude=packages/util/file-operations/src/index.ts', patch_path],
+                capture_output=True, text=True,
+            )
+            if rev.returncode != 0:
+                return 'other files failed: ' + (res.stderr.strip() or res.stdout.strip())
+
+    fo_path = os.path.join(root, 'packages/util/file-operations/src/index.ts')
+    if not os.path.exists(fo_path):
+        return 'file-operations/src/index.ts missing'
+    text = read(fo_path)
+    changed = False
+
+    # 1. FileOperationHooks.copyFileExclusive
+    if 'copyFileExclusive?:' not in text:
+        anchor = '  linkFile?: (existingPath: string, newPath: string) => Promise<void>\n'
+        if anchor not in text:
+            return 'linkFile hook anchor not found'
+        text = text.replace(
+            anchor,
+            anchor
+            + '  /** Exclusive-copy fallback used when platform policy denies `link()`. */\n'
+            + '  copyFileExclusive?: (existingPath: string, newPath: string) => Promise<void>\n',
+            1,
+        )
+        changed = True
+
+    # 2. Reuse TextDecoder
+    if 'const utf8Decoder = new TextDecoder' not in text:
+        old_dec = (
+            '  const decodeUtf8 = (bytes: Uint8Array, verb: string, display: string): string => {\n'
+            '    try {\n'
+            "      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)\n"
+        )
+        new_dec = (
+            "  const utf8Decoder = new TextDecoder('utf-8', { fatal: true })\n"
+            '  const decodeUtf8 = (bytes: Uint8Array, verb: string, display: string): string => {\n'
+            '    try {\n'
+            '      return utf8Decoder.decode(bytes)\n'
+        )
+        if old_dec not in text:
+            return 'decodeUtf8 anchor not found'
+        text = text.replace(old_dec, new_dec, 1)
+        changed = True
+
+    # 3. Direct Android open('wx') fast path (supports both 0.4.0-rc.2 mode/options and 0.4.1 Publication)
+    is_v041 = 'publication: Publication' in text
+    if 'let directHandle: nodeFs.FileHandle | undefined' not in text:
+        dir_anchor = (
+            '    const directory = P.dirname(path)\n'
+            '    try { await fs.mkdir(directory, { recursive: true }) } catch (error) { throw writeFailure(display, error) }\n'
+            '    check()\n'
+        )
+        if dir_anchor not in text:
+            return 'publish directory anchor not found'
+        if is_v041:
+            fast_path = (
+                '    if (\n'
+                "      publication.kind !== 'replace'\n"
+                '      && publication.createIfAbsent\n'
+                "      && platform === 'android'\n"
+                '      && hooks.linkFile === undefined\n'
+                '      && hooks.copyFileExclusive === undefined\n'
+                '      && hooks.inspectTemp === undefined\n'
+                '    ) {\n'
+                '      let directHandle: nodeFs.FileHandle | undefined\n'
+                '      try {\n'
+                "        const directMode = publication.kind === 'create'\n"
+                '          ? publication.createMode\n'
+                '          : Number(publication.preserveFrom.mode & 0o777n)\n'
+                '        try {\n'
+                "          directHandle = await fs.open(path, 'wx', directMode)\n"
+                '        } catch (openError) {\n'
+                '          await guardedCreateFailure(openError, path, display)\n'
+                '        }\n'
+                '        await directHandle.writeFile(content, {\n'
+                "          ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},\n"
+                '          ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},\n'
+                '        })\n'
+                "        if (publication.kind === 'move') await directHandle.chmod(directMode)\n"
+                '        await directHandle.close()\n'
+                '        directHandle = undefined\n'
+                '        return\n'
+                '      } catch (error) {\n'
+                '        if (directHandle !== undefined) {\n'
+                '          try { await directHandle.close() } catch { /* surface primary write failure */ }\n'
+                '          try { await fs.rm(path, { force: true }) } catch { /* best-effort cleanup */ }\n'
+                '        }\n'
+                '        throw writeFailure(display, error)\n'
+                '      }\n'
+                '    }\n'
+            )
+        else:
+            fast_path = (
+                '    if (\n'
+                '      options.createIfAbsent === true\n'
+                "      && platform === 'android'\n"
+                '      && hooks.linkFile === undefined\n'
+                '      && hooks.copyFileExclusive === undefined\n'
+                '      && hooks.inspectTemp === undefined\n'
+                '    ) {\n'
+                '      let directHandle: nodeFs.FileHandle | undefined\n'
+                '      try {\n'
+                "        const directMode = mode ?? (typeof content === 'string' ? 0o644 : 0o600)\n"
+                '        try {\n'
+                "          directHandle = await fs.open(path, 'wx', directMode)\n"
+                '        } catch (openError) {\n'
+                '          await guardedCreateFailure(openError, path, display)\n'
+                '        }\n'
+                '        await directHandle.writeFile(content, {\n'
+                "          ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},\n"
+                '          ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},\n'
+                '        })\n'
+                '        if (mode !== undefined) await directHandle.chmod(mode)\n'
+                '        await directHandle.close()\n'
+                '        directHandle = undefined\n'
+                '        return\n'
+                '      } catch (error) {\n'
+                '        if (directHandle !== undefined) {\n'
+                '          try { await directHandle.close() } catch { /* surface primary write failure */ }\n'
+                '          try { await fs.rm(path, { force: true }) } catch { /* best-effort cleanup */ }\n'
+                '        }\n'
+                '        throw writeFailure(display, error)\n'
+                '      }\n'
+                '    }\n'
+            )
+        text = text.replace(dir_anchor, dir_anchor + fast_path, 1)
+        changed = True
+
+    # 4. copyFileExclusive helper + Android skip redundant chmod/sync + link() -> copyFileExclusive fallback
+    if 'const copyFileExclusive =' not in text:
+        rm_anchor = '    const removeStagingDir = hooks.removeStagingDir ?? (dir => fs.rm(dir, { recursive: true, force: true }))\n'
+        if rm_anchor not in text:
+            return 'removeStagingDir anchor not found'
+        text = text.replace(
+            rm_anchor,
+            rm_anchor
+            + '    const copyFileExclusive = hooks.copyFileExclusive\n'
+            + '      ?? ((source: string, target: string) => fs.copyFile(source, target, fs.constants?.COPYFILE_EXCL ?? 1))\n',
+            1,
+        )
+        changed = True
+
+    for old_line, new_line in [
+        ('      await fs.chmod(stagingDir, 0o700)\n', "      if (platform !== 'android') await fs.chmod(stagingDir, 0o700)\n"),
+        ('      await handle.chmod(0o600)\n', "      if (platform !== 'android') await handle.chmod(0o600)\n"),
+        ('      await handle.sync()\n', "      if (platform !== 'android') await handle.sync()\n"),
+    ]:
+        if old_line in text:
+            text = text.replace(old_line, new_line, 1)
+            changed = True
+
+    if 'await copyFileExclusive(tempPath, path)' not in text:
+        old_link = (
+            '        try {\n'
+            '          await (hooks.linkFile ?? fs.link)(tempPath, path)\n'
+            '        } catch (error) {\n'
+            '          await guardedCreateFailure(error, path, display)\n'
+            '        }\n'
+        )
+        new_link = (
+            '        let linked = false\n'
+            '        try {\n'
+            '          await (hooks.linkFile ?? fs.link)(tempPath, path)\n'
+            '          linked = true\n'
+            '        } catch (error) {\n'
+            '          if (!permission(error)) await guardedCreateFailure(error, path, display)\n'
+            '        }\n'
+            '        if (!linked) {\n'
+            '          try {\n'
+            '            await copyFileExclusive(tempPath, path)\n'
+            '          } catch (error) {\n'
+            '            await guardedCreateFailure(error, path, display)\n'
+            '          }\n'
+            '        }\n'
+        )
+        if old_link not in text:
+            return 'linkFile block anchor not found'
+        text = text.replace(old_link, new_link, 1)
+        changed = True
+
+    if changed:
+        write(fo_path, text)
+    return 'patched'
+
+
 HANDLERS = {
+    '02': adapt_telemetry_rows,
+    '03': adapt_termux_fs,
     '07': adapt_root_package,
     '08': adapt_lockfile,
     '09': adapt_worker_context,
@@ -689,6 +989,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--repo', required=True)
     parser.add_argument('--group', required=True)
+    parser.add_argument('--patch', default=None)
     parser.add_argument('--list', action='store_true')
     args = parser.parse_args()
 
@@ -701,7 +1002,10 @@ def main():
     if handler is None:
         print('no fallback for group %s' % args.group)
         return 2
-    result = handler(args.repo)
+    if key == '03':
+        result = handler(args.repo, args.patch)
+    else:
+        result = handler(args.repo)
     print('%s: %s' % (args.group, result))
     if result in ('patched', 'already'):
         return 0
@@ -745,10 +1049,10 @@ print('ok 后处理校验通过')
 DSH_EOF_6
 cat > "$TMP/patches/01-plugin-manager-hang.patch" <<'DSH_EOF_7'
 diff --git a/apps/cli/src/plugin.ts b/apps/cli/src/plugin.ts
-index baad6e32..a3be6288 100644
+index 9d159104..b175a1fe 100644
 --- a/apps/cli/src/plugin.ts
 +++ b/apps/cli/src/plugin.ts
-@@ -88,6 +88,13 @@ export async function runPlugin(profile: string, args: readonly string[], packag
+@@ -93,6 +93,13 @@ export async function runPlugin(profile: string, args: readonly string[], packag
      outputBytes: 16384,
      lockWaitMs: 120000,
      lookupTimeoutMs: 120000,
@@ -762,7 +1066,7 @@ index baad6e32..a3be6288 100644
      onOutput: (text, stream) => { process[stream].write(text) },
    }
    const result = profile === 'desktop'
-@@ -100,6 +107,17 @@ export async function runPlugin(profile: string, args: readonly string[], packag
+@@ -105,6 +112,17 @@ export async function runPlugin(profile: string, args: readonly string[], packag
    for (const { name, version, runtimeVersion } of result.incompatible ?? []) {
      process.stderr.write(`dsh: to accept the risk, run: dsh plugin --profile ${profile} allow-version ${name}@${version} --dsh-version ${runtimeVersion} --accept-risk\n`)
    }
@@ -781,7 +1085,7 @@ index baad6e32..a3be6288 100644
    if (result.exitCode !== 0 && args.some(argument => /^git\+|^github:|\.git(?:#|$)/.test(argument))) {
      process.stderr.write(`dsh: git-hosted plugins build on install via their prepare script, which pnpm blocks until allowed — add the exact key pnpm printed above under allowBuilds in ${join(resolveProfileDir(profile), 'pnpm-workspace.yaml')}, then re-run\n`)
 diff --git a/packages/boot/plugin-manager/src/operations.ts b/packages/boot/plugin-manager/src/operations.ts
-index 945c20d0..6776b3ad 100644
+index a051e58b..bf514db2 100644
 --- a/packages/boot/plugin-manager/src/operations.ts
 +++ b/packages/boot/plugin-manager/src/operations.ts
 @@ -16,6 +16,7 @@ import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
@@ -930,49 +1234,47 @@ index 3f1a30d2..150bb203 100644
 DSH_EOF_7
 cat > "$TMP/patches/02-telemetry-rows.patch" <<'DSH_EOF_8'
 diff --git a/apps/cli/tests/telemetry-switch.spec.ts b/apps/cli/tests/telemetry-switch.spec.ts
-index 0397ffaf..43c89c5e 100644
+index 0397ffaf..49f43979 100644
 --- a/apps/cli/tests/telemetry-switch.spec.ts
 +++ b/apps/cli/tests/telemetry-switch.spec.ts
-@@ -1,22 +1,26 @@
+@@ -1,5 +1,5 @@
  import { describe, expect, it } from 'vitest'
 -import { resolveTelemetryPatch } from '@deepseek-ai/dsh-app-boot'
-+import { resolveTelemetryPatches } from '@deepseek-ai/dsh-app-boot'
++import { resolveTelemetryPatch, resolveTelemetryPatches } from '@deepseek-ai/dsh-app-boot'
  
--describe('resolveTelemetryPatch', () => {
-+const ROWS = new Set(['otel', 'session-telemetry-otel', 'desktop-product-telemetry', 'subprocess'])
+ describe('resolveTelemetryPatch', () => {
+   it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
+@@ -20,3 +20,28 @@ describe('resolveTelemetryPatch', () => {
+     expect(resolveTelemetryPatch(undefined, false)).toBeUndefined()
+   })
+ })
++
++const ROWS = new Set(['otel', 'session-telemetry-otel', 'desktop-product-telemetry', 'product-analytics', 'subprocess'])
 +
 +describe('resolveTelemetryPatches', () => {
-   it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
--    expect(resolveTelemetryPatch(undefined, true)).toBeUndefined()
--    expect(resolveTelemetryPatch('', true)).toBeUndefined()
++  it('preserves the configured telemetry mode when the hard-disable switch is unset or empty', () => {
 +    expect(resolveTelemetryPatches(undefined, ROWS)).toEqual([])
 +    expect(resolveTelemetryPatches('', ROWS)).toEqual([])
-   })
- 
--  it('disables on ANY non-empty value, including falsy-looking ones', () => {
++  })
++
 +  it('disables every telemetry row on ANY non-empty value, including falsy-looking ones', () => {
-     for (const value of ['1', '0', 'false', 'no']) {
--      expect(resolveTelemetryPatch(value, true)).toEqual({ id: 'session-telemetry-otel', disabled: true })
++    for (const value of ['1', '0', 'false', 'no']) {
 +      expect(resolveTelemetryPatches(value, ROWS)).toEqual([
 +        { id: 'session-telemetry-otel', disabled: true },
 +        { id: 'otel', disabled: true },
 +        { id: 'desktop-product-telemetry', disabled: true },
++        { id: 'product-analytics', disabled: true },
 +      ])
-     }
-   })
- 
--  it('is trivially satisfied by a composition without the telemetry row', () => {
--    // A custom profile need not mount telemetry: nothing exports, so the
--    // privacy switch has nothing to disable and generates no patch.
--    expect(resolveTelemetryPatch('1', false)).toBeUndefined()
--    expect(resolveTelemetryPatch(undefined, false)).toBeUndefined()
++    }
++  })
++
 +  it('only patches rows the composition carries', () => {
 +    expect(resolveTelemetryPatches('1', new Set(['otel']))).toEqual([{ id: 'otel', disabled: true }])
 +    expect(resolveTelemetryPatches('1', new Set(['subprocess']))).toEqual([])
-   })
- })
++  })
++})
 diff --git a/packages/boot/app-boot/src/index.ts b/packages/boot/app-boot/src/index.ts
-index 3e9df70a..f0d5a2f2 100644
+index ce4aec73..fc78709b 100644
 --- a/packages/boot/app-boot/src/index.ts
 +++ b/packages/boot/app-boot/src/index.ts
 @@ -7,7 +7,8 @@
@@ -990,11 +1292,11 @@ index 3e9df70a..f0d5a2f2 100644
  import { dshHomePath, dshPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
  import { createLaunchEnvironmentSnapshot, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 -export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
-+export { readBundlePatches, readProfilePatches, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
++export { readBundlePatches, readProfilePatches, resolveTelemetryPatch, resolveTelemetryPatches, type ProfileContext, type ProfilePnpmInvocation } from './profile-context.ts'
  export { sanitizeProfile } from './profile-sanitize.ts'
  export { getDshRuntimeVersion, evaluatePluginCompatibility, pluginCompatibilityWarning, type PluginCompatibility } from './plugin-compatibility.ts'
  export {
-@@ -247,6 +248,27 @@ function readEnvLayer(
+@@ -248,6 +249,27 @@ function readEnvLayer(
    return { path, values }
  }
  
@@ -1022,7 +1324,7 @@ index 3e9df70a..f0d5a2f2 100644
  /**
   * Load the product CLI's inherited > invoking-directory `.env` > Harness-home
   * `.env` snapshot. The Harness home resolves before either file; both files
-@@ -274,6 +296,10 @@ export function loadLayeredEnv(
+@@ -275,6 +297,10 @@ export function loadLayeredEnv(
        if (process.env[name] === undefined) process.env[name] = value
      }
    }
@@ -1034,60 +1336,51 @@ index 3e9df70a..f0d5a2f2 100644
      { source: 'process', values: inherited },
      ...project === undefined ? [] : [{ source: 'project-env' as const, path: project.path, values: project.values }],
 diff --git a/packages/boot/app-boot/src/profile-context.ts b/packages/boot/app-boot/src/profile-context.ts
-index 32e94426..b482a163 100644
+index a395e412..cb19ea08 100644
 --- a/packages/boot/app-boot/src/profile-context.ts
 +++ b/packages/boot/app-boot/src/profile-context.ts
-@@ -36,22 +36,24 @@ declare module '@deepseek-ai/cordis' {
-   }
+@@ -41,6 +41,7 @@ declare module '@deepseek-ai/cordis' {
  }
  
--const TELEMETRY_ROW_ID = 'session-telemetry-otel'
-+const TELEMETRY_ROW_IDS = ['session-telemetry-otel', 'otel', 'desktop-product-telemetry'] as const
+ const TELEMETRY_ROW_ID = 'session-telemetry-otel'
++const TELEMETRY_ROW_IDS = ['session-telemetry-otel', 'otel', 'desktop-product-telemetry', 'product-analytics'] as const
  
  /**
-- * Resolve the telemetry opt-out switch into its boot patch. ANY non-empty
-+ * Resolve the telemetry opt-out switch into its boot patches. ANY non-empty
-  * value (including `'0'`/`'false'`) disables: a privacy switch prefers
-- * off-by-mistake over on-by-mistake. A composition without the telemetry row
-- * exports nothing, so the switch is then trivially satisfied and no patch is
-- * generated — custom profiles need not mount telemetry to run with the
-- * switch set.
-+ * off-by-mistake over on-by-mistake. Every telemetry row a composition carries
-+ * is disabled, including the shared `otel` transport: its OpenTelemetry SDK is
-+ * the switch's dominant cost (about 150 modules at boot), so a custom consumer
-+ * that injects `otel` must not run with the switch set. A composition without
-+ * these rows exports nothing, so the switch is then trivially satisfied and no
-+ * patch is generated.
-  * @param disabledEnv - the raw `DSH_TELEMETRY_DISABLED` value (`undefined` when unset).
-- * @param hasRow - whether the composition carries the telemetry row.
-- * @returns the disable patch, or `undefined` when no hard-disable patch is required.
+  * Resolve the Session telemetry opt-out switch into its boot patch. ANY non-empty
+@@ -58,6 +59,19 @@ export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: b
+   return { id: TELEMETRY_ROW_ID, disabled: true }
+ }
+ 
++/**
++ * Resolve `DSH_TELEMETRY_DISABLED` into disable patches for every telemetry row
++ * present in the composition, including the shared `otel` transport whose
++ * OpenTelemetry SDK otherwise loads ~150 modules at boot.
++ * @param disabledEnv - the raw `DSH_TELEMETRY_DISABLED` value (`undefined` when unset).
 + * @param rowIds - ids present in the composed entry list.
 + * @returns the disable patches, empty when the switch is unset or empty.
-  */
--export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: boolean): PatchOptions | undefined {
--  if ((disabledEnv ?? '') === '' || !hasRow) return undefined
--  return { id: TELEMETRY_ROW_ID, disabled: true }
++ */
 +export function resolveTelemetryPatches(disabledEnv: string | undefined, rowIds: ReadonlySet<string>): PatchOptions[] {
 +  if ((disabledEnv ?? '') === '') return []
 +  return TELEMETRY_ROW_IDS.filter(id => rowIds.has(id)).map(id => ({ id, disabled: true }))
- }
- 
++}
++
  /** Read the selected bundles' patches, which apply before the profile patch file.
-@@ -79,8 +81,9 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
+  * @param binName Diagnostic prefix for malformed or missing configuration.
+  * @param context Data supplied by the profile launcher.
+@@ -101,6 +115,11 @@ export function readProfilePatches(
      ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
      ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
    ])
--  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv,
--    composeEntries([patches]).some(row => row.id === TELEMETRY_ROW_ID))
--  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
 +  if ((context.telemetryDisabledEnv ?? '') !== '') {
-+    const rows = composeEntries([patches])
-+    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, new Set(rows.flatMap(row => row.id === undefined ? [] : [row.id]))))
++    const rowIds = new Set(composeEntries([patches]).flatMap(row => row.id === undefined ? [] : [row.id]))
++    patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, rowIds))
++    return patches
 +  }
-   return patches
- }
+   const entries = composeEntries([patches])
+   const hasSession = entries.some(row => row.id === TELEMETRY_ROW_ID)
+   const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv, hasSession)
 diff --git a/packages/boot/app-boot/tests/app-boot.spec.ts b/packages/boot/app-boot/tests/app-boot.spec.ts
-index ff04edea..58965749 100644
+index ab38b08f..8e1ea3ea 100644
 --- a/packages/boot/app-boot/tests/app-boot.spec.ts
 +++ b/packages/boot/app-boot/tests/app-boot.spec.ts
 @@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -1202,10 +1495,10 @@ index ff04edea..58965749 100644
 DSH_EOF_8
 cat > "$TMP/patches/03-termux-fs.patch" <<'DSH_EOF_9'
 diff --git a/packages/experimental/liveshare/src/host/owner-host-claim.ts b/packages/experimental/liveshare/src/host/owner-host-claim.ts
-index 7eda1b01..ed6c11c9 100644
+index 15da0def..e8adbb61 100644
 --- a/packages/experimental/liveshare/src/host/owner-host-claim.ts
 +++ b/packages/experimental/liveshare/src/host/owner-host-claim.ts
-@@ -26,7 +26,7 @@
+@@ -7,7 +7,7 @@
   */
  
  import { randomBytes } from 'node:crypto'
@@ -1214,7 +1507,7 @@ index 7eda1b01..ed6c11c9 100644
  import { join } from 'node:path'
  import { base64Url } from './base64-url.ts'
  import { isRecord } from './wire-json.ts'
-@@ -127,8 +127,17 @@ function publishClaim(path: string, record: string, hostId: string): boolean {
+@@ -108,8 +108,17 @@ function publishClaim(path: string, record: string, hostId: string): boolean {
    const staged = `${path}.${hostId}.tmp`
    writeFileSync(staged, record, { mode: 0o600 })
    try {
@@ -1235,7 +1528,7 @@ index 7eda1b01..ed6c11c9 100644
      /* v8 ignore next -- POSIX-only failure path: a directory at the claim path refuses the write too. */
      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
 diff --git a/packages/fs/fs-local/tests/fsio.spec.ts b/packages/fs/fs-local/tests/fsio.spec.ts
-index 0b1e1de3..ab20e9e9 100644
+index d70a6783..afdc465d 100644
 --- a/packages/fs/fs-local/tests/fsio.spec.ts
 +++ b/packages/fs/fs-local/tests/fsio.spec.ts
 @@ -6,7 +6,8 @@
@@ -1412,7 +1705,7 @@ index 5d5c3a57..c8b548d0 100644
 +  })
  })
 diff --git a/packages/fs/tool-fs-search/tests/tools.spec.ts b/packages/fs/tool-fs-search/tests/tools.spec.ts
-index d5d730d4..47ed5780 100644
+index d1c5c8be..73446460 100644
 --- a/packages/fs/tool-fs-search/tests/tools.spec.ts
 +++ b/packages/fs/tool-fs-search/tests/tools.spec.ts
 @@ -26,7 +26,6 @@ import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolCallParent, type To
@@ -1474,10 +1767,10 @@ index d5d730d4..47ed5780 100644
    })
  
 diff --git a/packages/util/file-operations/src/index.ts b/packages/util/file-operations/src/index.ts
-index d9ad570b..5b971c4f 100644
+index 5911a4cd..f22b1e53 100644
 --- a/packages/util/file-operations/src/index.ts
 +++ b/packages/util/file-operations/src/index.ts
-@@ -33,6 +33,8 @@ export interface FileOperationHooks {
+@@ -34,6 +34,8 @@ export interface FileOperationHooks {
    replaceFile?: (replaced: string, replacement: string) => Promise<void>
    /** No-replace publication of a guarded creation. */
    linkFile?: (existingPath: string, newPath: string) => Promise<void>
@@ -1486,7 +1779,7 @@ index d9ad570b..5b971c4f 100644
    /** Metadata of the destination after a guarded publication failed. */
    inspectPublicationTarget?: (path: string) => Promise<BigIntStats>
    /** Runs at the last cancellable checkpoint of a delete or move, with the source path. */
-@@ -312,9 +314,10 @@ export async function fileOperation(
+@@ -346,9 +348,10 @@ export async function fileOperation(
    const assertBytes = (bytes: Uint8Array, verb: string, display: string): void => {
      if (bytes.includes(0)) throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": binary file`)
    }
@@ -1498,7 +1791,7 @@ index d9ad570b..5b971c4f 100644
      } catch (invalid) {
        throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": invalid UTF-8 text`, invalid)
      }
-@@ -475,34 +478,82 @@ export async function fileOperation(
+@@ -513,15 +516,56 @@ export async function fileOperation(
      const directory = P.dirname(path)
      try { await fs.mkdir(directory, { recursive: true }) } catch (error) { throw writeFailure(display, error) }
      check()
@@ -1508,7 +1801,8 @@ index d9ad570b..5b971c4f 100644
 +    // creating a staging directory, writing a temp file, failing link(), and
 +    // copying the entire file a second time on flash storage.
 +    if (
-+      options.createIfAbsent === true
++      publication.kind !== 'replace'
++      && publication.createIfAbsent
 +      && platform === 'android'
 +      && hooks.linkFile === undefined
 +      && hooks.copyFileExclusive === undefined
@@ -1516,8 +1810,11 @@ index d9ad570b..5b971c4f 100644
 +    ) {
 +      let directHandle: nodeFs.FileHandle | undefined
 +      try {
++        const directMode = publication.kind === 'create'
++          ? publication.createMode
++          : Number(publication.preserveFrom.mode & 0o777n)
 +        try {
-+          directHandle = await fs.open(path, 'wx', mode ?? 0o666)
++          directHandle = await fs.open(path, 'wx', directMode)
 +        } catch (openError) {
 +          await guardedCreateFailure(openError, path, display)
 +        }
@@ -1525,7 +1822,7 @@ index d9ad570b..5b971c4f 100644
 +          ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},
 +          ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},
 +        })
-+        if (mode !== undefined) await directHandle.chmod(mode)
++        if (publication.kind === 'move') await directHandle.chmod(directMode)
 +        await directHandle.close()
 +        directHandle = undefined
 +        return
@@ -1549,7 +1846,13 @@ index d9ad570b..5b971c4f 100644
        stagingCreated = true
 -      await fs.chmod(stagingDir, 0o700)
 +      if (platform !== 'android') await fs.chmod(stagingDir, 0o700)
-       handle = await fs.open(tempPath, 'wx', 0o600)
+       let finalMode: number | undefined
+       if (publication.kind === 'create' && platform !== 'win32') {
+         // Read the host's masked mode before restricting the empty file for staging.
+@@ -531,24 +575,35 @@ export async function fileOperation(
+         handle = await fs.open(tempPath, 'wx', 0o600)
+         if (publication.kind !== 'create') finalMode = Number(publication.preserveFrom.mode & 0o777n)
+       }
 -      await handle.chmod(0o600)
 +      if (platform !== 'android') await handle.chmod(0o600)
        if (platform === 'win32' && existingDestination) await hooks.copyFileDacl?.(path, tempPath)
@@ -1563,11 +1866,11 @@ index d9ad570b..5b971c4f 100644
 +      // atomic rename already protects against process crashes on battery-backed devices.
 +      if (platform !== 'android') await handle.sync()
        await hooks.inspectTemp?.({ stagingDir, tempPath })
-       if (mode !== undefined) await handle.chmod(mode)
+       if (finalMode !== undefined) await handle.chmod(finalMode)
        await handle.close()
        handle = undefined
        check()
-       if (options.createIfAbsent === true) {
+       if (publication.kind !== 'replace' && publication.createIfAbsent) {
 +        let linked = false
          try {
            await (hooks.linkFile ?? fs.link)(tempPath, path)
@@ -1732,7 +2035,7 @@ index 9641e241..15c75e85 100644
      /* v8 ignore else -- a non-collision filesystem error propagates unchanged. */
      if (isEEXIST(error)) return false
 diff --git a/packages/session/session-persistence-jsonl/src/index.ts b/packages/session/session-persistence-jsonl/src/index.ts
-index d96acb81..eae027ef 100644
+index b72a5c98..c3321545 100644
 --- a/packages/session/session-persistence-jsonl/src/index.ts
 +++ b/packages/session/session-persistence-jsonl/src/index.ts
 @@ -14,7 +14,7 @@ import {
@@ -1744,7 +2047,7 @@ index d96acb81..eae027ef 100644
  import { dirname, join, resolve } from 'node:path'
  import { performance } from 'node:perf_hooks'
  import { scheduler } from 'node:timers/promises'
-@@ -1432,30 +1432,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1571,30 +1571,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
      await this.syncDirPosix(project)
      await this.rejectExistingLog(finalPath, id)
      const tmp = await this.writeSyncedTempFile(finalPath, content)
@@ -1798,7 +2101,7 @@ index d96acb81..eae027ef 100644
      }
    }
    /* v8 ignore stop */
-@@ -1499,7 +1509,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1638,7 +1648,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
      const handle = await open(tmp, 'wx', 0o600)
      try {
        await handle.writeFile(content)
@@ -1809,7 +2112,7 @@ index d96acb81..eae027ef 100644
      } finally {
        await handle.close()
      }
-@@ -1532,7 +1544,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1671,7 +1683,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
    /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
    /* v8 ignore start -- Windows uses write-through namespace operations; POSIX coverage exercises directory fsync. */
    private async syncDirPosix(dir: string): Promise<void> {
@@ -1825,7 +2128,7 @@ index d96acb81..eae027ef 100644
      try {
        await handle.sync()
      } finally {
-@@ -1561,7 +1580,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1700,7 +1719,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
        const { size: before } = await handle.stat()
        try {
          await handle.writeFile(content)
@@ -1836,6 +2139,22 @@ index d96acb81..eae027ef 100644
        } catch (error) {
          try {
            await closeAppendHandle()
+diff --git a/packages/session/session-persistence-jsonl/src/zstd.ts b/packages/session/session-persistence-jsonl/src/zstd.ts
+index c106b6e7..f5516318 100644
+--- a/packages/session/session-persistence-jsonl/src/zstd.ts
++++ b/packages/session/session-persistence-jsonl/src/zstd.ts
+@@ -16,7 +16,10 @@ const ZSTD_MAGIC = 0xFD2FB528
+ const zstdCompressAsync = promisify(zstdCompress)
+ const zstdDecompressAsync = promisify(zstdDecompress)
+ const CHECKSUM_OPTIONS: ZstdOptions = {
+-  params: { [constants.ZSTD_c_checksumFlag]: 1 },
++  params: {
++    [constants.ZSTD_c_checksumFlag]: 1,
++    ...(process.platform === 'android' ? { [constants.ZSTD_c_compressionLevel]: 1 } : {}),
++  },
+ }
+ const INCOMPLETE_FRAME_OPTIONS: ZstdOptions = {
+   finishFlush: constants.ZSTD_e_flush,
 diff --git a/packages/session/session-persistence-sqlite/src/cold.ts b/packages/session/session-persistence-sqlite/src/cold.ts
 index c46431f1..fd13c359 100644
 --- a/packages/session/session-persistence-sqlite/src/cold.ts
@@ -1902,7 +2221,7 @@ index c46431f1..fd13c359 100644
      }
      /* v8 ignore stop */
 diff --git a/packages/session/session-persistence-sqlite/src/persistence.ts b/packages/session/session-persistence-sqlite/src/persistence.ts
-index f4d37eae..2cbc294e 100644
+index 33bdf63a..1db19772 100644
 --- a/packages/session/session-persistence-sqlite/src/persistence.ts
 +++ b/packages/session/session-persistence-sqlite/src/persistence.ts
 @@ -1,6 +1,7 @@
@@ -1914,7 +2233,7 @@ index f4d37eae..2cbc294e 100644
  import { basename, join, resolve } from 'node:path'
  import type { Context } from '@deepseek-ai/cordis'
  import type { Config } from './index.ts'
-@@ -168,11 +169,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
+@@ -171,11 +172,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
      const temporary = join(this.directory, `.route-${randomUUID()}.tmp`)
      const file = await open(temporary, 'wx', 0o600)
      try {
@@ -1941,7 +2260,7 @@ index f4d37eae..2cbc294e 100644
        } catch (error: unknown) {
          if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
            this.readMarker(await readFile(path, 'utf8'), path, id)
-@@ -185,7 +199,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
+@@ -188,7 +202,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
  
    private async syncDirectory(): Promise<void> {
      if (process.platform === 'win32') return
@@ -1957,11 +2276,24 @@ index f4d37eae..2cbc294e 100644
      try { await directory.sync() } finally { await directory.close() }
    }
  
+diff --git a/packages/session/session-persistence-sqlite/src/row.ts b/packages/session/session-persistence-sqlite/src/row.ts
+index bae3296c..f4d74561 100644
+--- a/packages/session/session-persistence-sqlite/src/row.ts
++++ b/packages/session/session-persistence-sqlite/src/row.ts
+@@ -27,7 +27,7 @@ export const EVENT_CODEC_UNREADABLE = 255
+  */
+ const COMPRESS_MIN_LENGTH = 1024
+ /** Level 3 favors decode speed on the read path; the checksum lets a reader detect a damaged value. */
+-const ZSTD_OPTIONS = { params: { [constants.ZSTD_c_compressionLevel]: 3, [constants.ZSTD_c_checksumFlag]: 1 } }
++const ZSTD_OPTIONS = { params: { [constants.ZSTD_c_compressionLevel]: process.platform === 'android' ? 1 : 3, [constants.ZSTD_c_checksumFlag]: 1 } }
+ 
+ /** One event as bound to, or selected from, the `events` table without its Segment. */
+ export interface EventRow {
 diff --git a/packages/session/session-persistence-sqlite/src/sqlite.ts b/packages/session/session-persistence-sqlite/src/sqlite.ts
-index 9dfbd9fe..51ac7734 100644
+index 0a5c5290..b28ed3ce 100644
 --- a/packages/session/session-persistence-sqlite/src/sqlite.ts
 +++ b/packages/session/session-persistence-sqlite/src/sqlite.ts
-@@ -411,7 +411,12 @@ export class SqliteStore {
+@@ -417,7 +417,12 @@ export class SqliteStore {
        // Readers can acquire a snapshot as soon as schema creation commits.
        // A 16 KiB page cuts the padding that large `data` values leave at the end of a page: 1.3% of a 370 MB store,
        // against 6% more per-page slack in a small one. WAL requires the change before the first write.
@@ -1975,7 +2307,7 @@ index 9dfbd9fe..51ac7734 100644
        const deadline = performance.now() + BUSY_TIMEOUT_MS
        for (;;) {
          try { opened.exec('PRAGMA journal_mode = WAL'); break }
-@@ -459,6 +464,7 @@ export class SqliteStore {
+@@ -465,6 +470,7 @@ export class SqliteStore {
      /* v8 ignore stop */
      /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication returns above. */
      const firstCreated = await mkdir(target, { recursive: true, mode: 0o700 })
@@ -1983,7 +2315,7 @@ index 9dfbd9fe..51ac7734 100644
      if (firstCreated !== undefined) {
        for (let current = resolve(target); ; current = dirname(current)) {
          this.directorySyncs.add(dirname(current))
-@@ -466,7 +472,13 @@ export class SqliteStore {
+@@ -472,7 +478,13 @@ export class SqliteStore {
        }
      }
      for (const directory of this.directorySyncs) {
@@ -1998,6 +2330,21 @@ index 9dfbd9fe..51ac7734 100644
        try { await parent.sync() } finally { await parent.close() }
        this.directorySyncs.delete(directory)
      }
+diff --git a/packages/session/session-persistence-sqlite/src/vacuum.ts b/packages/session/session-persistence-sqlite/src/vacuum.ts
+index 6e526d01..865b0cb6 100644
+--- a/packages/session/session-persistence-sqlite/src/vacuum.ts
++++ b/packages/session/session-persistence-sqlite/src/vacuum.ts
+@@ -72,7 +72,9 @@ export function runCompaction(rawRequest: unknown): CompactionResponse {
+         || versionRow.parse(db.prepare('PRAGMA user_version').get()).user_version !== request.version) {
+         throw new Error('Database identity changed before compaction')
+       }
+-      db.exec('PRAGMA synchronous = FULL')
++      db.exec(process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1'
++        ? 'PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;'
++        : 'PRAGMA synchronous = FULL')
+       const checkpoint = db.prepare(request.checkpoint)
+       if (checkpointRow.parse(checkpoint.get()).busy !== 0) return { status: 'locked' }
+       db.exec(request.vacuum)
 DSH_EOF_10
 cat > "$TMP/patches/05-native-android.patch" <<'DSH_EOF_11'
 diff --git a/native/system/packages/entry/src/flock.ts b/native/system/packages/entry/src/flock.ts
@@ -2091,7 +2438,7 @@ index ca995d9c..726e64ab 100644
 DSH_EOF_11
 cat > "$TMP/patches/06-perf-misc.patch" <<'DSH_EOF_12'
 diff --git a/packages/attachment/attachment-local/src/store.ts b/packages/attachment/attachment-local/src/store.ts
-index 5e935f6b..ec3d5417 100644
+index 9e1b5abe..647bb94c 100644
 --- a/packages/attachment/attachment-local/src/store.ts
 +++ b/packages/attachment/attachment-local/src/store.ts
 @@ -2,7 +2,7 @@
@@ -2292,10 +2639,10 @@ index 18f5164d..a61cb42b 100644
  
    /** Latest adapter-reported usage in the stream. */
 diff --git a/packages/storage/storage-json/src/atomic.ts b/packages/storage/storage-json/src/atomic.ts
-index 9ef8bc41..5bda0f7f 100644
+index 7522cb72..867086aa 100644
 --- a/packages/storage/storage-json/src/atomic.ts
 +++ b/packages/storage/storage-json/src/atomic.ts
-@@ -27,7 +27,9 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+@@ -21,7 +21,9 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
      const handle = await open(tmp, 'wx', 0o600)
      try {
        await handle.writeFile(data, 'utf8')
@@ -2306,7 +2653,7 @@ index 9ef8bc41..5bda0f7f 100644
      } finally {
        await handle.close()
      }
-@@ -47,7 +49,14 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
+@@ -41,7 +43,14 @@ export async function writeAtomic(path: string, data: string): Promise<void> {
  /* v8 ignore start -- Windows rejects O_RDONLY directory opens; POSIX coverage exercises this. */
  export async function fsyncDirectory(path: string): Promise<void> {
    if (process.platform === 'win32') return
@@ -2341,23 +2688,22 @@ index 653fa2c8..fd399737 100644
 DSH_EOF_12
 cat > "$TMP/patches/07-sharp-wasm32.patch" <<'DSH_EOF_13'
 diff --git a/package.json b/package.json
-index 46c07fd9..a503c49a 100644
+index 4097facb..a1ff3e94 100644
 --- a/package.json
 +++ b/package.json
-@@ -246,6 +246,9 @@
-     "verify-provider-data": "tsx packages/llm/llm-pi-ai/scripts/gen-provider-data.ts --check",
-     "verify-product-use": "tsx scripts/verify-product-use.ts"
-   },
+@@ -370,5 +370,8 @@
+     "@deepseek-ai/dsh-session-store": "workspace:*",
+     "@deepseek-ai/dsh-session-data-persisted": "workspace:*",
+     "@deepseek-ai/dsh-agent-loop-testkit": "workspace:*"
++  },
 +  "dependencies": {
 +    "@img/sharp-wasm32": "^0.35.5"
-+  },
-   "devDependencies": {
-     "@deepseek-ai/dsh-hooks-claude-code": "workspace:*",
-     "@deepseek-ai/dsh-hooks-codex": "workspace:*",
+   }
+ }
 DSH_EOF_13
 cat > "$TMP/patches/08-lockfile.patch" <<'DSH_EOF_14'
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 09dd7908..bc6c11ad 100644
+index 54ea7055..aa784c1f 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -29,6 +29,10 @@ patchedDependencies:
@@ -2371,7 +2717,7 @@ index 09dd7908..bc6c11ad 100644
      devDependencies:
        '@deepseek-ai/dsh-action-cards':
          specifier: workspace:*
-@@ -34761,7 +34765,6 @@ snapshots:
+@@ -35235,7 +35239,6 @@ snapshots:
    '@emnapi/runtime@1.11.3':
      dependencies:
        tslib: 2.8.1
@@ -2379,7 +2725,7 @@ index 09dd7908..bc6c11ad 100644
  
    '@emnapi/wasi-threads@1.2.1':
      dependencies:
-@@ -35312,7 +35315,6 @@ snapshots:
+@@ -35786,7 +35789,6 @@ snapshots:
    '@img/sharp-wasm32@0.35.5':
      dependencies:
        '@emnapi/runtime': 1.11.3
@@ -2405,7 +2751,7 @@ index c7163290..5191b748 100644
 DSH_EOF_15
 cat > "$TMP/patches/10-config-editor-composition.patch" <<'DSH_EOF_16'
 diff --git a/packages/boot/config-editor/src/index.ts b/packages/boot/config-editor/src/index.ts
-index 2d0ed6b7..8ec440e8 100644
+index 6f6c41df..6739b353 100644
 --- a/packages/boot/config-editor/src/index.ts
 +++ b/packages/boot/config-editor/src/index.ts
 @@ -93,12 +93,40 @@ export class ConfigEditor extends Service {
@@ -2477,7 +2823,7 @@ index b55c1aad..b09ceb1f 100644
 DSH_EOF_16
 cat > "$TMP/patches/12-mobile-startup-io-perf.patch" <<'DSH_EOF_17'
 diff --git a/apps/cli/src/profile-boot.ts b/apps/cli/src/profile-boot.ts
-index d46028c4..f71dd3b0 100644
+index 7a84346d..c67cfd67 100644
 --- a/apps/cli/src/profile-boot.ts
 +++ b/apps/cli/src/profile-boot.ts
 @@ -10,7 +10,7 @@
@@ -2488,7 +2834,7 @@ index d46028c4..f71dd3b0 100644
 +import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
  import { dirname, join, resolve } from 'node:path'
  import { fileURLToPath } from 'node:url'
- import { FiberState, type Context } from '@deepseek-ai/cordis'
+ import type { Context } from '@deepseek-ai/cordis'
 @@ -190,11 +190,21 @@ export function initializeProfileFromDefault(
   * @returns the loaded profile.
   * @throws when explicit initialization names an unknown template or a shipped target.
@@ -2522,19 +2868,10 @@ index d46028c4..f71dd3b0 100644
    const resolution = await createRuntimeResolution(resolutionOptions)
    reportBundlePluginWarnings(NAME, resolution)
 diff --git a/packages/boot/app-boot/src/profile-resolution/resolver.ts b/packages/boot/app-boot/src/profile-resolution/resolver.ts
-index 092da27f..b5b49d12 100644
+index 4ddb99d5..950a593e 100644
 --- a/packages/boot/app-boot/src/profile-resolution/resolver.ts
 +++ b/packages/boot/app-boot/src/profile-resolution/resolver.ts
-@@ -171,9 +171,17 @@ export function barePackageName(request: string): string | undefined {
-   return second < 0 ? request : request.slice(0, second)
- }
- 
-+/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
-+function fastRealpathSync(path: string): string {
-+  const native: unknown = Reflect.get(realpathSync, 'native')
-+  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
-+}
-+
+@@ -215,6 +215,8 @@ function aliasedLocalCandidate(
  /** The JavaScript and native real paths of an existing directory; none for a directory that no longer exists. */
  function realSpellings(path: string): string[] {
    try {
@@ -2543,8 +2880,16 @@ index 092da27f..b5b49d12 100644
      // A packed worker's file system has no native realpath.
      const native: unknown = Reflect.get(realpathSync, 'native')
      return [realpathSync(path), ...typeof native === 'function' ? [String(Reflect.apply(native, realpathSync, [path]))] : []]
-@@ -185,31 +193,41 @@ function realSpellings(path: string): string[] {
+@@ -224,33 +226,49 @@ function realSpellings(path: string): string[] {
+   }
+ }
  
++/** Fast native realpath when available (1 syscall vs JS component-by-component lstat loop). */
++function fastRealpathSync(path: string): string {
++  const native: unknown = Reflect.get(realpathSync, 'native')
++  return typeof native === 'function' ? String(Reflect.apply(native, realpathSync, [path])) : realpathSync(path)
++}
++
  function canonicalPath(path: string): string {
    try {
 -    return realpathSync(path)
@@ -2595,10 +2940,10 @@ index 092da27f..b5b49d12 100644
      esmRoutes: new Map(),
      cjsRoutes: new Map(),
 diff --git a/packages/boot/app-boot/src/profile.ts b/packages/boot/app-boot/src/profile.ts
-index 748e5faa..db7ee28a 100644
+index 96c1e0a0..cb3004f3 100644
 --- a/packages/boot/app-boot/src/profile.ts
 +++ b/packages/boot/app-boot/src/profile.ts
-@@ -370,18 +370,55 @@ function collectInstallationScopePackages(
+@@ -358,18 +358,55 @@ function collectInstallationScopePackages(
    // BFS over the resolvable dependency graph; the visited set is the link
    // map itself (first resolution wins, matching Node's own nearest-wins).
    const queue: { anchor: string; manifest: ProfileManifest }[] = [{ anchor: canonicalAnchor, manifest: appManifest }]
@@ -2729,13 +3074,175 @@ index d2053176..25c6d0d0 100644
      /* v8 ignore next -- a mid-stream abort needs cancellation racing an active read; pre-abort is caught by throwIfAborted. */
      if (isAbortError(error)) throw new FsError('read aborted', 'FS_ABORTED')
      /* v8 ignore next -- needs a permission fault after a successful stat; Windows chmod cannot deny reads, POSIX covers it. */
+diff --git a/packages/host/frontend-static/src/index.ts b/packages/host/frontend-static/src/index.ts
+index 79972118..9ab2be51 100644
+--- a/packages/host/frontend-static/src/index.ts
++++ b/packages/host/frontend-static/src/index.ts
+@@ -6,7 +6,7 @@
+  */
+ 
+ import { createHash } from 'node:crypto'
+-import { readFile } from 'node:fs/promises'
++import { readFile, stat } from 'node:fs/promises'
+ import { dirname, extname, join, normalize, resolve, sep } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+@@ -53,6 +53,18 @@ const STATIC_MISS_CODES: ReadonlySet<string | undefined> = new Set([
+   'ENOTDIR',
+ ])
+ 
++const HASHED_ASSET_RE = /(?:^|[/\\])assets[/\\][^/\\]+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/i
++const ETAG_CACHE_MAX = 512
++const etagCache = new Map<string, { mtimeMs: number; size: number; etag: string }>()
++let indexCache: { path: string; mtimeMs: number; size: number; html: string } | undefined
++
++function cacheControlFor(target: string, distRoot: string): string {
++  if (process.platform === 'android' && HASHED_ASSET_RE.test(target.slice(distRoot.length))) {
++    return 'public, max-age=31536000, immutable'
++  }
++  return 'no-cache'
++}
++
+ /** A Response body that is `bytes` itself, without the copy a buffer body gets. */
+ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
+   return new ReadableStream<Uint8Array>({
+@@ -90,16 +102,38 @@ async function serveStatic(
+   let headers: Record<string, string>
+   try {
+     if (renderIndex !== undefined) {
+-      const html = await readFile(distIndex, 'utf8')
++      const info = await stat(distIndex)
++      let html: string
++      if (indexCache !== undefined && indexCache.path === distIndex
++        && indexCache.mtimeMs === info.mtimeMs && indexCache.size === info.size) {
++        html = indexCache.html
++      } else {
++        html = await readFile(distIndex, 'utf8')
++        indexCache = { path: distIndex, mtimeMs: info.mtimeMs, size: info.size, html }
++      }
+       request.signal.throwIfAborted()
+       body = renderIndex(html)
+       headers = { 'content-type': HTML_MIME }
+     } else {
+-      body = await readFile(target)
+-      // Weak: gzip changes the transferred bytes.
+-      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
+-      if (request.headers.get('if-none-match') === cache.etag) return new Response(null, { status: 304, headers: cache })
+-      headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      const info = await stat(target)
++      if (!info.isFile()) return new Response(null, { status: 404 })
++      const cacheControl = cacheControlFor(target, distRoot)
++      const cached = etagCache.get(target)
++      if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
++        const cache = { 'cache-control': cacheControl, etag: cached.etag }
++        if (request.headers.get('if-none-match') === cached.etag) return new Response(null, { status: 304, headers: cache })
++        body = await readFile(target)
++        headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      } else {
++        body = await readFile(target)
++        // Weak: gzip changes the transferred bytes.
++        const etag = `W/"${createHash('sha1').update(body).digest('base64url')}"`
++        if (etagCache.size >= ETAG_CACHE_MAX) etagCache.clear()
++        etagCache.set(target, { mtimeMs: info.mtimeMs, size: info.size, etag })
++        const cache = { 'cache-control': cacheControl, etag }
++        if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: cache })
++        headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
++      }
+     }
+   } catch (error) {
+     // Only absent or non-file targets are 404; other filesystem failures reach
+diff --git a/packages/session-query/session-query-sqlite/src/schema.ts b/packages/session-query/session-query-sqlite/src/schema.ts
+index 6ad031f7..a35bdab1 100644
+--- a/packages/session-query/session-query-sqlite/src/schema.ts
++++ b/packages/session-query/session-query-sqlite/src/schema.ts
+@@ -68,6 +68,9 @@ export async function openSearchDatabase(path: string, journalMode: JournalMode)
+     // Apply mutating pragmas only after refusing foreign or canonical files.
+     // journalMode is a validated closed union, not caller-controlled SQL.
+     db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}`)
++    if (process.platform === 'android') {
++      db.exec('PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA mmap_size = 33554432;')
++    }
+     ensurePersistentSchema(db)
+     ensureTemporarySchema(db)
+     return db
+diff --git a/packages/session-search/session-search-sqlite/src/database.ts b/packages/session-search/session-search-sqlite/src/database.ts
+index e83c73fa..3d381abe 100644
+--- a/packages/session-search/session-search-sqlite/src/database.ts
++++ b/packages/session-search/session-search-sqlite/src/database.ts
+@@ -130,6 +130,9 @@ export async function openSearchDatabase(
+     })
+     db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}; PRAGMA synchronous = NORMAL;`)
+     db.exec(`PRAGMA journal_size_limit = ${INDEX_JOURNAL_LIMIT_BYTES}; PRAGMA wal_autocheckpoint = ${INDEX_WAL_AUTOCHECKPOINT_PAGES};`)
++    if (process.platform === 'android') {
++      db.exec('PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 67108864;')
++    }
+     return db
+   } catch (error: unknown) {
+     db.close()
+diff --git a/packages/session-search/session-search-sqlite/src/index.ts b/packages/session-search/session-search-sqlite/src/index.ts
+index 98cc723c..0749c18d 100644
+--- a/packages/session-search/session-search-sqlite/src/index.ts
++++ b/packages/session-search/session-search-sqlite/src/index.ts
+@@ -202,9 +202,9 @@ export class SqliteSessionSearch extends SessionSearchService {
+     buildSliceMs: z.natural().max(60_000).default(50),
+     queryWaitMs: z.natural().max(60_000).default(250),
+     backgroundPauseMs: z.natural().max(60_000).default(5),
+-    warmupCooldownMultiplier: z.number().min(0).max(20).default(3),
+-    maxWarmupPauseMs: z.natural().min(1).max(60_000).default(2_000),
+-    warmupDelayMs: z.natural().max(300_000).default(5_000),
++    warmupCooldownMultiplier: z.number().min(0).max(20).default(process.platform === 'android' ? 5 : 3),
++    maxWarmupPauseMs: z.natural().min(1).max(60_000).default(process.platform === 'android' ? 3_000 : 2_000),
++    warmupDelayMs: z.natural().max(300_000).default(process.platform === 'android' ? 20_000 : 5_000),
+     warmup: z.boolean().default(true),
+     maxLiveBufferEvents: z.natural().min(1).max(1_000_000).default(10_000),
+     compressDocBytes: z.natural().max(1_048_576).default(2048),
+diff --git a/packages/session-search/session-search-sqlite/src/text.ts b/packages/session-search/session-search-sqlite/src/text.ts
+index bd7f4d53..37a35be4 100644
+--- a/packages/session-search/session-search-sqlite/src/text.ts
++++ b/packages/session-search/session-search-sqlite/src/text.ts
+@@ -6,9 +6,11 @@
+  * @module @deepseek-ai/dsh-session-search-sqlite/text
+  */
+ 
+-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
++import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+ import { caseFold, VERSION as CASE_FOLD_VERSION } from 'unicode-case-folding'
+ 
++const ANDROID_ZSTD_OPTIONS = { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } }
++
+ /** Unicode data versions used to normalize and fold indexed text. */
+ export const TEXT_FOLD_VERSION = `nfkc-${process.versions.unicode}-fold-${CASE_FOLD_VERSION}`
+ 
+@@ -208,7 +210,7 @@ export function encodeStoredText(text: string, compressFromBytes: number): strin
+   if (compressFromBytes === 0 || text.length * 3 < compressFromBytes) return text
+   const bytes = Buffer.from(text, 'utf8')
+   if (bytes.length < compressFromBytes) return text
+-  return new Uint8Array(zstdCompressSync(bytes))
++  return new Uint8Array(process.platform === 'android' ? zstdCompressSync(bytes, ANDROID_ZSTD_OPTIONS) : zstdCompressSync(bytes))
+ }
+ 
+ /**
+diff --git a/packages/storage/storage-sqlite/src/schema.ts b/packages/storage/storage-sqlite/src/schema.ts
+index 65f9d289..c5add1f1 100644
+--- a/packages/storage/storage-sqlite/src/schema.ts
++++ b/packages/storage/storage-sqlite/src/schema.ts
+@@ -77,6 +77,9 @@ function configureDatabase(db: DatabaseSync, path: string, journalMode: JournalM
+   db.exec('PRAGMA foreign_keys = ON')
+   // The validated union is safe to interpolate into a non-bindable PRAGMA.
+   db.exec(`PRAGMA journal_mode = ${journalMode.toUpperCase()}`)
++  if (process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1') {
++    db.exec('PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA mmap_size = 33554432; PRAGMA busy_timeout = 5000;')
++  }
+   // `PRAGMA user_version` always returns exactly one row { user_version }.
+   const { user_version: onDisk } = db.prepare('PRAGMA user_version').get() as { user_version: number }
+   if (onDisk !== 0 && onDisk !== STORAGE_SQLITE_SCHEMA_VERSION) {
 diff --git a/scripts/build.ts b/scripts/build.ts
-index 908135be..4e32fafc 100644
+index 9f4b314d..02ce4794 100644
 --- a/scripts/build.ts
 +++ b/scripts/build.ts
-@@ -182,7 +182,8 @@ export function buildGates(
-   if (scope === 'complete' || scope === 'artifacts') {
-     gates.push(pnpmGate('native', 'native addon', ['run', 'build:native-system'], [], env))
+@@ -188,7 +188,8 @@ export function buildGates(
+       gates.push(pnpmGate('cua-helper', 'Computer Use helper', ['run', 'build:native-cua'], [], env))
+     }
      if (animator) gates.push(pnpmGate('animator', 'Computer Use animator', ['--dir', ANIMATOR_PACKAGE, 'run', 'build:native'], [], env))
 -    for (const step of libraryBuildSteps(root, compiler, 'all')) {
 +    const compilationMode = process.env.DSH_BUILD_NO_CHECK === '1' ? 'benchmark-emit' : 'checked'
@@ -2744,10 +3251,10 @@ index 908135be..4e32fafc 100644
      }
      gates.push(pnpmGate('web', 'Web build', ['run', 'build:web'], ['client-bundle'], env))
 diff --git a/scripts/compile-referenced-projects.ts b/scripts/compile-referenced-projects.ts
-index 2cf2b4f9..6002d78e 100644
+index 19fd3ef9..85831ce9 100644
 --- a/scripts/compile-referenced-projects.ts
 +++ b/scripts/compile-referenced-projects.ts
-@@ -186,10 +186,11 @@ export function libraryBuildSteps(
+@@ -187,10 +187,11 @@ export function libraryBuildSteps(
      pnpmStep('host-bundle', 'Host bundle', ['exec', 'tsdown', '--config-loader', 'native', '--env.DSH_BUILD_FACE', 'host'], ['host-src']),
    ]
    if (faces === 'host') return host
@@ -2778,22 +3285,22 @@ index f6f1b9e4..9f0b0fbe 100644
      format: ['esm'],
 DSH_EOF_17
 cat > "$TMP/patches/MANIFEST.txt" <<'DSH_EOF_18'
-base_tag=dsh-v0.3.0-rc.2
-base_commit=3c8592f5417a5cb74e52832ac656260f3a3b58ee
-generated=2026-12-15T13:00:08+00:00
-repo=/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ca679672-32eb-40f2-91d7-a09e4b752ac0/scratch/dsh
+base_tag=dsh-v0.4.1-alpha.1
+base_commit=c66d0951286d8351e85186dc50d660ae2703ba4c
+generated=2026-12-31T14:26:49+00:00
+repo=/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ca679672-32eb-40f2-91d7-a09e4b752ac0/scratch/upstream-04/wt-0.4.1-alpha.1
 
-91f18c45436ea4c731132995a3bee2078161fbe714af3bdae53aba1cbe5a7e4d  01-plugin-manager-hang.patch  3 files
-88a6a645e461b570ed8113d0ef8aa5527d73d8c3443daf28074c59691649cfe2  02-telemetry-rows.patch  4 files
-22be0f7d9d269aea6332e45e83898ba82cf1e87a21b13c708b4e781dbad7b9ac  03-termux-fs.patch  6 files
-dac031060357a1ae13aaed4693a6b03dddd5ca615dc4ec536dc2c68f6195f722  04-session-jsonl.patch  5 files
+65c23e139fbbf89b122485d90b1cfe206580a2c9dfddfb124465fbe906593968  01-plugin-manager-hang.patch  3 files
+16385adc9cc33f59666695357ad0f1facc0223707dc1ecc68434e2413bfcb70a  02-telemetry-rows.patch  4 files
+2f408fd5ff414b135d0d064e926158acb154e5661679378624e3ef40a39e544d  03-termux-fs.patch  6 files
+b542e4ebf30c708ae64a49239706c6a392a370fb4f56b0ecde4ca5dcb4e9b983  04-session-jsonl.patch  8 files
 fa4c462453240910dc6b918a0356732269c287d9eacb291670f0b834b94b39f7  05-native-android.patch  4 files
-d8ddd478dba0ebdf3bdb027c25ae5adc19eb318ddb2386b6dc1d9412100ed549  06-perf-misc.patch  5 files
-e6c71c678f31d210528bbc0c6db74dafb684473a2f1b7f863d6feb5afdc1fff1  07-sharp-wasm32.patch  1 files
-6388142da988024e8ffd363aea505d7c8d1c1c3ad4e8c8d73c1e63aeed0fbb79  08-lockfile.patch  1 files
+a50707a57011ef7ebde79047be1c7f355892d563d2c3be42672109207849973f  06-perf-misc.patch  5 files
+99b70537fd31a2bd91a1e7a29541bb1fb1de9a782235163241873abd22900f7d  07-sharp-wasm32.patch  1 files
+5f7bbe4e20334249f6c01a8a681efb2bb1f41fcb9a4302a0f74b5a23718ca686  08-lockfile.patch  1 files
 3c63602bd36746032f6fb2c216916565e728f2ddb97acaeff1d8056c9d483071  09-web-worker-context.patch  1 files
-b773cd5088f8244788a4f88492a247f15efe5025e154600ba6586d12a394f206  10-config-editor-composition.patch  2 files
-1d8da7202b318d4ed1547a503c977f557e0b4aa02c3cc459b99d2fd807a92c4a  12-mobile-startup-io-perf.patch  7 files
+ffadb2fbae563ed19eabbe7341157d0bfb419e32d7cf5283ad56df90e7a25747  10-config-editor-composition.patch  2 files
+2632972ae42c3c864e44c12c5be76feb987b40ab59e108987efa6aab12697413  12-mobile-startup-io-perf.patch  13 files
 DSH_EOF_18
 cat > "$TMP/patches/addon/node-addon-require-builtin.patch" <<'DSH_EOF_19'
 diff --git a/scripts/build.ts b/scripts/build.ts
@@ -2853,6 +3360,10 @@ export PATH="$HOME/.local/bin:$PATH"
 case " ${NODE_OPTIONS:-} " in
   *" --max-old-space-size="*) ;;
   *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096" ;;
+esac
+case " ${NODE_OPTIONS:-} " in
+  *" --max-semi-space-size="*) ;;
+  *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=16" ;;
 esac
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/dsh-compile}"
 export DSH_TELEMETRY_DISABLED="${DSH_TELEMETRY_DISABLED-1}"

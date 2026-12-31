@@ -3,7 +3,8 @@ set -euo pipefail
 
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO="${REPO:-/data/data/com.termux/files/home/deepseek-harness}"
-VERSION="${1:-0.3.0-rc.2}"
+DEFAULT_VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version)" "$REPO/apps/cli/package.json" 2>/dev/null || echo "0.4.0-alpha.1")
+VERSION="${1:-$DEFAULT_VERSION}"
 ARCH="aarch64"
 WORK="${WORK:-$(CDPATH= cd -- "$SELF_DIR/.." && pwd)/dist}"
 PKG="$WORK/pkg"
@@ -37,6 +38,7 @@ tar -C "$REPO" --hard-dereference \
   --exclude='./node_modules/.cache' \
   --exclude='./.agents' \
   --exclude='./docs' \
+  --exclude='./scripts' \
   --exclude='./snapshots' \
   --exclude='./benchmarks' \
   --exclude='./website' \
@@ -107,6 +109,10 @@ fi
 case " ${NODE_OPTIONS:-} " in
   *" --max-old-space-size="*) ;;
   *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096" ;;
+esac
+case " ${NODE_OPTIONS:-} " in
+  *" --max-semi-space-size="*) ;;
+  *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=16" ;;
 esac
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${HOME}/.cache/dsh-compile}"
 export DSH_TELEMETRY_DISABLED="${DSH_TELEMETRY_DISABLED-1}"

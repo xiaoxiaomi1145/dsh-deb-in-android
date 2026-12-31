@@ -58,9 +58,12 @@ emit 03-termux-fs "Termux 文件系统兼容（link 回退 / rg PATH 回退 / li
 emit 04-session-jsonl "会话持久化 Termux 兼容与读写加速（JSONL + SQLite）" \
   packages/session/session-persistence-jsonl/src/index.ts \
   packages/session/session-persistence-jsonl/src/generation.ts \
+  packages/session/session-persistence-jsonl/src/zstd.ts \
   packages/session/session-persistence-sqlite/src/persistence.ts \
   packages/session/session-persistence-sqlite/src/cold.ts \
-  packages/session/session-persistence-sqlite/src/sqlite.ts
+  packages/session/session-persistence-sqlite/src/sqlite.ts \
+  packages/session/session-persistence-sqlite/src/row.ts \
+  packages/session/session-persistence-sqlite/src/vacuum.ts
 
 emit 05-native-android "native/system Android aarch64 构建与 flock（跳过 getReport 卡顿）" \
   native/system/packages/entry/src/flock.ts \
@@ -88,11 +91,17 @@ emit 10-config-editor-composition "配置编辑器：每层配置只合并一次
   packages/boot/config-editor/src/index.ts \
   packages/settings/settings/tests/configuration-inheritance.spec.ts
 
-emit 12-mobile-startup-io-perf "手机端启动加速、流式读取优化与快速构建开关" \
+emit 12-mobile-startup-io-perf "手机端启动/静态资源/SQLite/检索加速、流式读取优化与快速构建开关" \
   packages/boot/app-boot/src/profile.ts \
   packages/boot/app-boot/src/profile-resolution/resolver.ts \
   apps/cli/src/profile-boot.ts \
   packages/fs/fs-local/src/fsio.ts \
+  packages/host/frontend-static/src/index.ts \
+  packages/session-search/session-search-sqlite/src/database.ts \
+  packages/session-search/session-search-sqlite/src/text.ts \
+  packages/session-search/session-search-sqlite/src/index.ts \
+  packages/storage/storage-sqlite/src/schema.ts \
+  packages/session-query/session-query-sqlite/src/schema.ts \
   scripts/build.ts \
   scripts/compile-referenced-projects.ts \
   tsdown.config.ts

@@ -1,8 +1,8 @@
 diff --git a/apps/cli/src/plugin.ts b/apps/cli/src/plugin.ts
-index baad6e32..a3be6288 100644
+index 9d159104..b175a1fe 100644
 --- a/apps/cli/src/plugin.ts
 +++ b/apps/cli/src/plugin.ts
-@@ -88,6 +88,13 @@ export async function runPlugin(profile: string, args: readonly string[], packag
+@@ -93,6 +93,13 @@ export async function runPlugin(profile: string, args: readonly string[], packag
      outputBytes: 16384,
      lockWaitMs: 120000,
      lookupTimeoutMs: 120000,
@@ -16,7 +16,7 @@ index baad6e32..a3be6288 100644
      onOutput: (text, stream) => { process[stream].write(text) },
    }
    const result = profile === 'desktop'
-@@ -100,6 +107,17 @@ export async function runPlugin(profile: string, args: readonly string[], packag
+@@ -105,6 +112,17 @@ export async function runPlugin(profile: string, args: readonly string[], packag
    for (const { name, version, runtimeVersion } of result.incompatible ?? []) {
      process.stderr.write(`dsh: to accept the risk, run: dsh plugin --profile ${profile} allow-version ${name}@${version} --dsh-version ${runtimeVersion} --accept-risk\n`)
    }
@@ -35,7 +35,7 @@ index baad6e32..a3be6288 100644
    if (result.exitCode !== 0 && args.some(argument => /^git\+|^github:|\.git(?:#|$)/.test(argument))) {
      process.stderr.write(`dsh: git-hosted plugins build on install via their prepare script, which pnpm blocks until allowed — add the exact key pnpm printed above under allowBuilds in ${join(resolveProfileDir(profile), 'pnpm-workspace.yaml')}, then re-run\n`)
 diff --git a/packages/boot/plugin-manager/src/operations.ts b/packages/boot/plugin-manager/src/operations.ts
-index 945c20d0..6776b3ad 100644
+index a051e58b..bf514db2 100644
 --- a/packages/boot/plugin-manager/src/operations.ts
 +++ b/packages/boot/plugin-manager/src/operations.ts
 @@ -16,6 +16,7 @@ import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'

@@ -64,7 +64,7 @@ index 9641e241..15c75e85 100644
      /* v8 ignore else -- a non-collision filesystem error propagates unchanged. */
      if (isEEXIST(error)) return false
 diff --git a/packages/session/session-persistence-jsonl/src/index.ts b/packages/session/session-persistence-jsonl/src/index.ts
-index d96acb81..eae027ef 100644
+index b72a5c98..c3321545 100644
 --- a/packages/session/session-persistence-jsonl/src/index.ts
 +++ b/packages/session/session-persistence-jsonl/src/index.ts
 @@ -14,7 +14,7 @@ import {
@@ -76,7 +76,7 @@ index d96acb81..eae027ef 100644
  import { dirname, join, resolve } from 'node:path'
  import { performance } from 'node:perf_hooks'
  import { scheduler } from 'node:timers/promises'
-@@ -1432,30 +1432,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1571,30 +1571,40 @@ export class JsonlSessionPersistence extends SessionPersistence {
      await this.syncDirPosix(project)
      await this.rejectExistingLog(finalPath, id)
      const tmp = await this.writeSyncedTempFile(finalPath, content)
@@ -130,7 +130,7 @@ index d96acb81..eae027ef 100644
      }
    }
    /* v8 ignore stop */
-@@ -1499,7 +1509,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1638,7 +1648,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
      const handle = await open(tmp, 'wx', 0o600)
      try {
        await handle.writeFile(content)
@@ -141,7 +141,7 @@ index d96acb81..eae027ef 100644
      } finally {
        await handle.close()
      }
-@@ -1532,7 +1544,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1671,7 +1683,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
    /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
    /* v8 ignore start -- Windows uses write-through namespace operations; POSIX coverage exercises directory fsync. */
    private async syncDirPosix(dir: string): Promise<void> {
@@ -157,7 +157,7 @@ index d96acb81..eae027ef 100644
      try {
        await handle.sync()
      } finally {
-@@ -1561,7 +1580,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
+@@ -1700,7 +1719,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
        const { size: before } = await handle.stat()
        try {
          await handle.writeFile(content)
@@ -168,6 +168,22 @@ index d96acb81..eae027ef 100644
        } catch (error) {
          try {
            await closeAppendHandle()
+diff --git a/packages/session/session-persistence-jsonl/src/zstd.ts b/packages/session/session-persistence-jsonl/src/zstd.ts
+index c106b6e7..f5516318 100644
+--- a/packages/session/session-persistence-jsonl/src/zstd.ts
++++ b/packages/session/session-persistence-jsonl/src/zstd.ts
+@@ -16,7 +16,10 @@ const ZSTD_MAGIC = 0xFD2FB528
+ const zstdCompressAsync = promisify(zstdCompress)
+ const zstdDecompressAsync = promisify(zstdDecompress)
+ const CHECKSUM_OPTIONS: ZstdOptions = {
+-  params: { [constants.ZSTD_c_checksumFlag]: 1 },
++  params: {
++    [constants.ZSTD_c_checksumFlag]: 1,
++    ...(process.platform === 'android' ? { [constants.ZSTD_c_compressionLevel]: 1 } : {}),
++  },
+ }
+ const INCOMPLETE_FRAME_OPTIONS: ZstdOptions = {
+   finishFlush: constants.ZSTD_e_flush,
 diff --git a/packages/session/session-persistence-sqlite/src/cold.ts b/packages/session/session-persistence-sqlite/src/cold.ts
 index c46431f1..fd13c359 100644
 --- a/packages/session/session-persistence-sqlite/src/cold.ts
@@ -234,7 +250,7 @@ index c46431f1..fd13c359 100644
      }
      /* v8 ignore stop */
 diff --git a/packages/session/session-persistence-sqlite/src/persistence.ts b/packages/session/session-persistence-sqlite/src/persistence.ts
-index f4d37eae..2cbc294e 100644
+index 33bdf63a..1db19772 100644
 --- a/packages/session/session-persistence-sqlite/src/persistence.ts
 +++ b/packages/session/session-persistence-sqlite/src/persistence.ts
 @@ -1,6 +1,7 @@
@@ -246,7 +262,7 @@ index f4d37eae..2cbc294e 100644
  import { basename, join, resolve } from 'node:path'
  import type { Context } from '@deepseek-ai/cordis'
  import type { Config } from './index.ts'
-@@ -168,11 +169,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
+@@ -171,11 +172,24 @@ export class SqliteSessionPersistence extends SessionPersistence {
      const temporary = join(this.directory, `.route-${randomUUID()}.tmp`)
      const file = await open(temporary, 'wx', 0o600)
      try {
@@ -273,7 +289,7 @@ index f4d37eae..2cbc294e 100644
        } catch (error: unknown) {
          if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
            this.readMarker(await readFile(path, 'utf8'), path, id)
-@@ -185,7 +199,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
+@@ -188,7 +202,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
  
    private async syncDirectory(): Promise<void> {
      if (process.platform === 'win32') return
@@ -289,11 +305,24 @@ index f4d37eae..2cbc294e 100644
      try { await directory.sync() } finally { await directory.close() }
    }
  
+diff --git a/packages/session/session-persistence-sqlite/src/row.ts b/packages/session/session-persistence-sqlite/src/row.ts
+index bae3296c..f4d74561 100644
+--- a/packages/session/session-persistence-sqlite/src/row.ts
++++ b/packages/session/session-persistence-sqlite/src/row.ts
+@@ -27,7 +27,7 @@ export const EVENT_CODEC_UNREADABLE = 255
+  */
+ const COMPRESS_MIN_LENGTH = 1024
+ /** Level 3 favors decode speed on the read path; the checksum lets a reader detect a damaged value. */
+-const ZSTD_OPTIONS = { params: { [constants.ZSTD_c_compressionLevel]: 3, [constants.ZSTD_c_checksumFlag]: 1 } }
++const ZSTD_OPTIONS = { params: { [constants.ZSTD_c_compressionLevel]: process.platform === 'android' ? 1 : 3, [constants.ZSTD_c_checksumFlag]: 1 } }
+ 
+ /** One event as bound to, or selected from, the `events` table without its Segment. */
+ export interface EventRow {
 diff --git a/packages/session/session-persistence-sqlite/src/sqlite.ts b/packages/session/session-persistence-sqlite/src/sqlite.ts
-index 9dfbd9fe..51ac7734 100644
+index 0a5c5290..b28ed3ce 100644
 --- a/packages/session/session-persistence-sqlite/src/sqlite.ts
 +++ b/packages/session/session-persistence-sqlite/src/sqlite.ts
-@@ -411,7 +411,12 @@ export class SqliteStore {
+@@ -417,7 +417,12 @@ export class SqliteStore {
        // Readers can acquire a snapshot as soon as schema creation commits.
        // A 16 KiB page cuts the padding that large `data` values leave at the end of a page: 1.3% of a 370 MB store,
        // against 6% more per-page slack in a small one. WAL requires the change before the first write.
@@ -307,7 +336,7 @@ index 9dfbd9fe..51ac7734 100644
        const deadline = performance.now() + BUSY_TIMEOUT_MS
        for (;;) {
          try { opened.exec('PRAGMA journal_mode = WAL'); break }
-@@ -459,6 +464,7 @@ export class SqliteStore {
+@@ -465,6 +470,7 @@ export class SqliteStore {
      /* v8 ignore stop */
      /* v8 ignore start -- Windows cannot fsync directory handles; its write-through publication returns above. */
      const firstCreated = await mkdir(target, { recursive: true, mode: 0o700 })
@@ -315,7 +344,7 @@ index 9dfbd9fe..51ac7734 100644
      if (firstCreated !== undefined) {
        for (let current = resolve(target); ; current = dirname(current)) {
          this.directorySyncs.add(dirname(current))
-@@ -466,7 +472,13 @@ export class SqliteStore {
+@@ -472,7 +478,13 @@ export class SqliteStore {
        }
      }
      for (const directory of this.directorySyncs) {
@@ -330,3 +359,18 @@ index 9dfbd9fe..51ac7734 100644
        try { await parent.sync() } finally { await parent.close() }
        this.directorySyncs.delete(directory)
      }
+diff --git a/packages/session/session-persistence-sqlite/src/vacuum.ts b/packages/session/session-persistence-sqlite/src/vacuum.ts
+index 6e526d01..865b0cb6 100644
+--- a/packages/session/session-persistence-sqlite/src/vacuum.ts
++++ b/packages/session/session-persistence-sqlite/src/vacuum.ts
+@@ -72,7 +72,9 @@ export function runCompaction(rawRequest: unknown): CompactionResponse {
+         || versionRow.parse(db.prepare('PRAGMA user_version').get()).user_version !== request.version) {
+         throw new Error('Database identity changed before compaction')
+       }
+-      db.exec('PRAGMA synchronous = FULL')
++      db.exec(process.platform === 'android' && process.env.DSH_SQLITE_STRICT_SYNC !== '1'
++        ? 'PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;'
++        : 'PRAGMA synchronous = FULL')
+       const checkpoint = db.prepare(request.checkpoint)
+       if (checkpointRow.parse(checkpoint.get()).busy !== 0) return { status: 'locked' }
+       db.exec(request.vacuum)

@@ -1,8 +1,8 @@
 diff --git a/packages/experimental/liveshare/src/host/owner-host-claim.ts b/packages/experimental/liveshare/src/host/owner-host-claim.ts
-index 7eda1b01..ed6c11c9 100644
+index 15da0def..e8adbb61 100644
 --- a/packages/experimental/liveshare/src/host/owner-host-claim.ts
 +++ b/packages/experimental/liveshare/src/host/owner-host-claim.ts
-@@ -26,7 +26,7 @@
+@@ -7,7 +7,7 @@
   */
  
  import { randomBytes } from 'node:crypto'
@@ -11,7 +11,7 @@ index 7eda1b01..ed6c11c9 100644
  import { join } from 'node:path'
  import { base64Url } from './base64-url.ts'
  import { isRecord } from './wire-json.ts'
-@@ -127,8 +127,17 @@ function publishClaim(path: string, record: string, hostId: string): boolean {
+@@ -108,8 +108,17 @@ function publishClaim(path: string, record: string, hostId: string): boolean {
    const staged = `${path}.${hostId}.tmp`
    writeFileSync(staged, record, { mode: 0o600 })
    try {
@@ -32,7 +32,7 @@ index 7eda1b01..ed6c11c9 100644
      /* v8 ignore next -- POSIX-only failure path: a directory at the claim path refuses the write too. */
      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
 diff --git a/packages/fs/fs-local/tests/fsio.spec.ts b/packages/fs/fs-local/tests/fsio.spec.ts
-index 0b1e1de3..ab20e9e9 100644
+index d70a6783..afdc465d 100644
 --- a/packages/fs/fs-local/tests/fsio.spec.ts
 +++ b/packages/fs/fs-local/tests/fsio.spec.ts
 @@ -6,7 +6,8 @@
@@ -209,7 +209,7 @@ index 5d5c3a57..c8b548d0 100644
 +  })
  })
 diff --git a/packages/fs/tool-fs-search/tests/tools.spec.ts b/packages/fs/tool-fs-search/tests/tools.spec.ts
-index d5d730d4..47ed5780 100644
+index d1c5c8be..73446460 100644
 --- a/packages/fs/tool-fs-search/tests/tools.spec.ts
 +++ b/packages/fs/tool-fs-search/tests/tools.spec.ts
 @@ -26,7 +26,6 @@ import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolCallParent, type To
@@ -271,10 +271,10 @@ index d5d730d4..47ed5780 100644
    })
  
 diff --git a/packages/util/file-operations/src/index.ts b/packages/util/file-operations/src/index.ts
-index d9ad570b..5b971c4f 100644
+index 5911a4cd..f22b1e53 100644
 --- a/packages/util/file-operations/src/index.ts
 +++ b/packages/util/file-operations/src/index.ts
-@@ -33,6 +33,8 @@ export interface FileOperationHooks {
+@@ -34,6 +34,8 @@ export interface FileOperationHooks {
    replaceFile?: (replaced: string, replacement: string) => Promise<void>
    /** No-replace publication of a guarded creation. */
    linkFile?: (existingPath: string, newPath: string) => Promise<void>
@@ -283,7 +283,7 @@ index d9ad570b..5b971c4f 100644
    /** Metadata of the destination after a guarded publication failed. */
    inspectPublicationTarget?: (path: string) => Promise<BigIntStats>
    /** Runs at the last cancellable checkpoint of a delete or move, with the source path. */
-@@ -312,9 +314,10 @@ export async function fileOperation(
+@@ -346,9 +348,10 @@ export async function fileOperation(
    const assertBytes = (bytes: Uint8Array, verb: string, display: string): void => {
      if (bytes.includes(0)) throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": binary file`)
    }
@@ -295,7 +295,7 @@ index d9ad570b..5b971c4f 100644
      } catch (invalid) {
        throw fail('FS_NOT_TEXT', `cannot ${verb} "${display}": invalid UTF-8 text`, invalid)
      }
-@@ -475,34 +478,82 @@ export async function fileOperation(
+@@ -513,15 +516,56 @@ export async function fileOperation(
      const directory = P.dirname(path)
      try { await fs.mkdir(directory, { recursive: true }) } catch (error) { throw writeFailure(display, error) }
      check()
@@ -305,7 +305,8 @@ index d9ad570b..5b971c4f 100644
 +    // creating a staging directory, writing a temp file, failing link(), and
 +    // copying the entire file a second time on flash storage.
 +    if (
-+      options.createIfAbsent === true
++      publication.kind !== 'replace'
++      && publication.createIfAbsent
 +      && platform === 'android'
 +      && hooks.linkFile === undefined
 +      && hooks.copyFileExclusive === undefined
@@ -313,8 +314,11 @@ index d9ad570b..5b971c4f 100644
 +    ) {
 +      let directHandle: nodeFs.FileHandle | undefined
 +      try {
++        const directMode = publication.kind === 'create'
++          ? publication.createMode
++          : Number(publication.preserveFrom.mode & 0o777n)
 +        try {
-+          directHandle = await fs.open(path, 'wx', mode ?? 0o666)
++          directHandle = await fs.open(path, 'wx', directMode)
 +        } catch (openError) {
 +          await guardedCreateFailure(openError, path, display)
 +        }
@@ -322,7 +326,7 @@ index d9ad570b..5b971c4f 100644
 +          ...typeof content === 'string' ? { encoding: 'utf8' as const } : {},
 +          ...cancellable && env.signal !== undefined ? { signal: env.signal } : {},
 +        })
-+        if (mode !== undefined) await directHandle.chmod(mode)
++        if (publication.kind === 'move') await directHandle.chmod(directMode)
 +        await directHandle.close()
 +        directHandle = undefined
 +        return
@@ -346,7 +350,13 @@ index d9ad570b..5b971c4f 100644
        stagingCreated = true
 -      await fs.chmod(stagingDir, 0o700)
 +      if (platform !== 'android') await fs.chmod(stagingDir, 0o700)
-       handle = await fs.open(tempPath, 'wx', 0o600)
+       let finalMode: number | undefined
+       if (publication.kind === 'create' && platform !== 'win32') {
+         // Read the host's masked mode before restricting the empty file for staging.
+@@ -531,24 +575,35 @@ export async function fileOperation(
+         handle = await fs.open(tempPath, 'wx', 0o600)
+         if (publication.kind !== 'create') finalMode = Number(publication.preserveFrom.mode & 0o777n)
+       }
 -      await handle.chmod(0o600)
 +      if (platform !== 'android') await handle.chmod(0o600)
        if (platform === 'win32' && existingDestination) await hooks.copyFileDacl?.(path, tempPath)
@@ -360,11 +370,11 @@ index d9ad570b..5b971c4f 100644
 +      // atomic rename already protects against process crashes on battery-backed devices.
 +      if (platform !== 'android') await handle.sync()
        await hooks.inspectTemp?.({ stagingDir, tempPath })
-       if (mode !== undefined) await handle.chmod(mode)
+       if (finalMode !== undefined) await handle.chmod(finalMode)
        await handle.close()
        handle = undefined
        check()
-       if (options.createIfAbsent === true) {
+       if (publication.kind !== 'replace' && publication.createIfAbsent) {
 +        let linked = false
          try {
            await (hooks.linkFile ?? fs.link)(tempPath, path)

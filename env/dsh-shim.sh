@@ -12,6 +12,10 @@ case " ${NODE_OPTIONS:-} " in
   *" --max-old-space-size="*) ;;
   *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096" ;;
 esac
+case " ${NODE_OPTIONS:-} " in
+  *" --max-semi-space-size="*) ;;
+  *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=16" ;;
+esac
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/dsh-compile}"
 export DSH_TELEMETRY_DISABLED="${DSH_TELEMETRY_DISABLED-1}"
 export NARB_BACKEND="${NARB_BACKEND-napi}"

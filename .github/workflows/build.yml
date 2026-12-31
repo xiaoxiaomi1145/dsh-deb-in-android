@@ -4,6 +4,10 @@ on:
     - cron: '23 4,16 * * *'
   workflow_dispatch:
     inputs:
+      tag:
+        description: target upstream tag (e.g. dsh-v0.4.0-rc.2 or dsh-v0.4.1-alpha.1; leave empty for auto)
+        required: false
+        default: ''
       force:
         description: rebuild even if the release already exists
         required: false
@@ -25,16 +29,39 @@ jobs:
       - id: a
         env:
           GH_TOKEN: ${{ github.token }}
+          REQ_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -eu
-          up='https://api.github.com/repos/deepseek-ai/deepseek-harness/releases?per_page=20'
-          tag=$(curl -fsSL -H "Authorization: token $GH_TOKEN" "$up" | jq -r 'sort_by(.published_at) | reverse | .[0].tag_name // empty' || true)
-          if [ -z "${tag:-}" ]; then
+          have_list=$(gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' || true)
+          if [ -n "${REQ_TAG:-}" ]; then
+            tag="$REQ_TAG"
+          else
+            up='https://api.github.com/repos/deepseek-ai/deepseek-harness/releases?per_page=30'
+            # Collect latest release per active major.minor.patch track (e.g. 0.4.1 and 0.4.0), ordered newest first.
+            candidates=$(curl -fsSL -H "Authorization: token $GH_TOKEN" "$up" | jq -r '
+              sort_by(.published_at) | reverse
+              | reduce .[] as $r ({seen: {}, out: []};
+                  ($r.tag_name | capture("^(?:dsh-)?v?(?<mmp>[0-9]+\\.[0-9]+\\.[0-9]+)") | .mmp // "other") as $mmp
+                  | if .seen[$mmp] then . else .seen[$mmp] = true | .out += [$r.tag_name] end
+                )
+              | .out[:2] | .[]' || true)
+            tag=""
+            for cand in $candidates; do
+              if ! printf '%s\n' "$have_list" | grep -Fxq "$cand"; then
+                tag="$cand"
+                break
+              fi
+            done
+            if [ -z "$tag" ]; then
+              tag=$(printf '%s\n' "$candidates" | head -1)
+            fi
+            if [ -z "$tag" ]; then
               tag=$(git ls-remote --tags --refs https://github.com/deepseek-ai/deepseek-harness.git | awk -F/ '{print $NF}' | sort -V | tail -1)
+            fi
           fi
           ver=${tag#dsh-v}
           ver=${ver#v}
-          have=$(gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' | grep -Fx "$tag" || true)
+          have=$(printf '%s\n' "$have_list" | grep -Fx "$tag" || true)
           go=1
           if [ -n "$have" ]; then
             if [ "${{ github.event.inputs.force }}" != "yes" ]; then go=0; fi
@@ -139,4 +166,8 @@ jobs:
           if [ "${FORCE:-}" = "yes" ]; then gh release delete "$TAG" --yes --cleanup-tag || true; fi
           body="dsh $VER termux aarch64"
           if [ -n "${NOTES:-}" ]; then body=$(printf '%s\n\n%s' "$body" "$NOTES"); fi
-          gh release create "$TAG" "$f" -t "$TAG" -n "$body"
+          EXTRA_FLAGS=()
+          case "$TAG" in
+            *-alpha*|*-beta*) EXTRA_FLAGS+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" "$f" -t "$TAG" -n "$body" "${EXTRA_FLAGS[@]}"
